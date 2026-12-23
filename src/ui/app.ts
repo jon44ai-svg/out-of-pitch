@@ -1,5 +1,6 @@
 import { mergeCatalog, parseModelCsv, searchModels } from "../catalog/csv";
-import { ENGINE_FACTORIES, isRunnable } from "../engines/registry";
+import { isRunnable } from "../engines/registry";
+import { createSeparationEngine } from "../engines/worker-client";
 import { decodeAudioFile, downloadBlob, encodeWav } from "../audio/audio";
 import { pitchShiftStereo } from "../audio/pitch";
 import {
@@ -18,7 +19,7 @@ import {
 import { currentCapabilities } from "../runtime/capabilities";
 import { confirmDialog, createFileButton, createPicker } from "./controls";
 import { APP_VERSION } from "../version";
-import { configureOrtThreads, loadOrt, ortCacheState } from "../engines/ort";
+import { configureOrtThreads, ortCacheState } from "../engines/ort";
 import { SegmentEtaEstimator, separationLoadStatus, startProgressHeartbeat } from "./separationStatus";
 import {
   DEFAULT_PERF_CONFIG, PERF_FIELDS, clampPerfValue, loadPerfConfig,
@@ -642,16 +643,29 @@ export class App {
       const runHeaviness = opts.resume?.heaviness ?? this.settings.heaviness;
       const perf = opts.resume?.perf ?? this.perfConfig[runHeaviness];
       const effectiveThreads = configureOrtThreads(perf.threads);
-      await loadOrt();
-      this.progress.label = `Loading cached ${model.name}…`;
-      this.renderStatus();
-      engine = await ENGINE_FACTORIES[model.engine](model, this.store);
+      // Roadmap #1: separation runs in a Web Worker so the UI/player stay
+      // responsive; in-process fallback only if the worker can't start,
+      // with the reason shown (never a silent downgrade).
+      engine = await createSeparationEngine(model, this.store, {
+        onFallback: (reason) => {
+          fallbackNote += `Worker unavailable (${reason}) — separating on the main thread, UI may stutter. `;
+          this.addLog("separation", `worker fallback to main thread: ${reason}`);
+        },
+      });
+      const transportNote = engine.transport === "worker"
+        ? " in a worker thread — player and UI stay usable"
+        : " on the main thread";
+      this.addLog("separation",
+        `transport=${engine.transport}` +
+        (engine.workerCapabilities
+          ? ` worker providers=${engine.workerCapabilities.providers.join(",")} wasmThreads=${engine.workerCapabilities.wasmThreads}`
+          : ""));
       const resumeSegments = opts.resume
         ? await loadSegmentCheckpoints(opts.resume.segmentIndex)
         : undefined;
       if (!opts.resume) { await clearCheckpoint(); this.checkpoint = null; }
-      this.progress.label =
-        `Separating "${source.title}" with ${model.name} (${runHeaviness})…`;
+      this.progress.label = fallbackNote +
+        `Separating "${source.title}" with ${model.name} (${runHeaviness})${transportNote}…`;
       // Bug #8: do not reset separationStartedAt here — the displayed
       // elapsed used to jump back to 0 after the loading phase. The
       // ETA estimator gets its own engine-phase baseline instead
@@ -673,6 +687,12 @@ export class App {
         }
       }, this.abort.signal, {
         heaviness: runHeaviness, perf, resumeSegments,
+        onPhase: (phase) => {
+          this.progress.label = fallbackNote + (phase === "loading"
+            ? `Loading ${model.name}${transportNote}…`
+            : `Separating "${source.title}" with ${model.name} (${runHeaviness})${transportNote}…`);
+          this.renderStatus();
+        },
         onCheckpoint: async (segment) => {
           await saveSegmentCheckpoint(segment);
           this.checkpoint = {

@@ -13,6 +13,9 @@ export interface SeparateOptions {
   resumeSegments?: SegmentCheckpoint[];
   /** Called after each finished segment so the UI can checkpoint it. */
   onCheckpoint?: (segment: SegmentCheckpoint) => Promise<void> | void;
+  /** Worker transport phase ("loading" model / "separating"); main-thread
+   *  engines never call it. */
+  onPhase?: (phase: "loading" | "separating") => void;
 }
 
 export interface ProgressDetail {
@@ -32,7 +35,11 @@ export interface SeparationEngine {
   dispose(): Promise<void>;
 }
 
-export type EngineFactory = (model: AudioModel, store: ModelStore) => Promise<SeparationEngine>;
+/** Engines only ever read model files; the worker supplies an OPFS shim
+ *  with this shape instead of a full ModelStore. */
+export type ModelFileReader = Pick<ModelStore, "readFile">;
+
+export type EngineFactory = (model: AudioModel, store: ModelFileReader) => Promise<SeparationEngine>;
 
 /** Resolved config for a run: explicit perf wins, else mode defaults. */
 export function perfFor(options?: SeparateOptions): PerfModeConfig {

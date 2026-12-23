@@ -1,7 +1,6 @@
 import type { AudioModel } from "../types";
-import type { ModelStore } from "../storage/modelStore";
 import { deinterleave, interleave, istft, stft } from "../audio/stft";
-import { SegmentedEngine } from "./engine";
+import { SegmentedEngine, type ModelFileReader } from "./engine";
 import { createSession, runModel, type OrtSession } from "./ort";
 
 /**
@@ -106,7 +105,7 @@ class SpleeterEngine extends SegmentedEngine {
   }
 }
 
-export async function createSpleeterEngine(model: AudioModel, store: ModelStore): Promise<SpleeterEngine> {
+export async function createSpleeterEngine(model: AudioModel, store: ModelFileReader): Promise<SpleeterEngine> {
   // Stem names come from the catalog `stems` column; each stem's file is
   // named after it (vocals.fp16.onnx, drums.fp16.onnx, …). Fall back to
   // deriving stem names from file names for imported catalogs.

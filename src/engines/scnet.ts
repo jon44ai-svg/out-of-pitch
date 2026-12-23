@@ -1,7 +1,6 @@
 import type { AudioModel, Stem } from "../types";
-import type { ModelStore } from "../storage/modelStore";
 import { fft } from "../audio/stft";
-import { perfFor, type ProgressDetail, type SeparateOptions, type SeparationEngine } from "./engine";
+import { perfFor, type ProgressDetail, type SeparateOptions, type ModelFileReader, type SeparationEngine } from "./engine";
 import type { SegmentCheckpoint } from "../storage/checkpoint";
 import { createSession, runModel, type OrtSession } from "./ort";
 
@@ -270,7 +269,7 @@ function clamp(v: number): number {
   return Math.max(-1, Math.min(1, v));
 }
 
-export async function createScnetEngine(model: AudioModel, store: ModelStore): Promise<ScnetEngine> {
+export async function createScnetEngine(model: AudioModel, store: ModelFileReader): Promise<ScnetEngine> {
   if (model.stems?.length && model.stems.join("|") !== SCNET_STEMS.join("|")) {
     throw new Error(
       `${model.name}: catalog stems (${model.stems.join("|")}) do not match SCNet graph order (${SCNET_STEMS.join("|")}).`,

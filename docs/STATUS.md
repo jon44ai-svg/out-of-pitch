@@ -1,4 +1,4 @@
-# out-of-pitch feature status — updated 2026-12-24 IST (v0.7.13 player; v0.7.12 auto-release APK)
+# out-of-pitch feature status — updated 2026-12-24 IST (v0.7.15 worker separation; v0.7.14 arm64 APK; v0.7.13 player)
 
 | # | Feature | Status | % |
 |---|---|---|---|
@@ -12,7 +12,7 @@
 | 8 | Presets export/import | mixer preset JSON | 100 |
 | 9 | MP3/M4A/Opus export | MediaRecorder realtime encode, WAV fallback if unsupported | 85 |
 | 10 | Logs export/copy, selectable sections | Settings > Logs, 6 sections | 100 |
-| 11 | Generation 3x faster | eco overlap/yield landed; worker+WASM FFT planned (worker-plan.md), est. MDX 25-45→6-12min | 40 |
+| 11 | Generation 3x faster | eco overlap/yield + worker-thread separation landed (v0.7.15); WASM FFT/coi still planned (perf-3x-plan.md) | 55 |
 | 12 | Heaviness choice | eco/balanced/max setting wired to engine | 90 |
 | 13 | CPU/RAM/GPU/disk display | resource monitor (browser proxies, labeled honest) | 80 |
 | 14 | UI/UX 3D animations visual DJ | visualizer canvas, card animations, accent color, toggles | 75 |
@@ -21,10 +21,11 @@
 | 17 | Medium articles | medium-lessons.md (9 sources) | 100 |
 | 18 | Sorted research files + zip | README index + GLOSSARY + zip attached in chat | 100 |
 
-Tests: 99 passing (unit/integration/e2e/perf/regression/features).
-Next wave: worker separation, MDX-variant engines, coi-serviceworker. SCNet phone test pending (eco, 162 s song).
+Tests: 137 passing (unit/integration/e2e/perf/regression/features/worker/player).
+Next wave: roadmap #2 native ORT APK, #3 quality tier, coi-serviceworker. Phone tests pending: worker separation responsiveness/cancel/resume, player Media Session, SCNet eco.
 | 19 | Companion downloads Android/iPhone/computer | YouTube tab download box | 100 |
 | 20 | Native Android (Capacitor, not RN) | android/ project + CI APK workflow | 80 |
 | 21 | Local vs native companion compute choice | Settings picker + /capabilities + /separate; SCNet native in Termux companion via onnxruntime (bug #7, v0.7.1), browser fallback | 95 |
 | 22 | Music player | sticky player bar (all tabs): play/pause/stop, seek slider + times, -10s/+10s, loop, Original/Stems preview switching at same position, Songs-tab Preview, mixer edits live-apply; Media Session metadata/playbackState/position + phone lock-screen/notification controls (play/pause/stop/seek) | 90 |
 | 23 | APK auto-release | Android CI publishes every version to GitHub Releases as out-of-pitch-v<version>.apk (first: v0.7.12) | 100 |
+| 24 | Worker-thread separation | Spleeter/MDX/SCNet in dedicated module worker (transferable PCM/stems/checkpoints, checkpoint ack backpressure, soft+hard cancel, watchdog, main-thread fallback with honest status, OPFS model read in worker); UI/player responsive during separation | 90 |

@@ -1,7 +1,6 @@
 import type { AudioModel } from "../types";
-import type { ModelStore } from "../storage/modelStore";
 import { deinterleave, interleave, istft, stft } from "../audio/stft";
-import { SegmentedEngine } from "./engine";
+import { SegmentedEngine, type ModelFileReader } from "./engine";
 import { createSession, runModel, type OrtSession } from "./ort";
 
 /**
@@ -82,7 +81,7 @@ class MdxEngine extends SegmentedEngine {
   }
 }
 
-export async function createMdxEngine(model: AudioModel, store: ModelStore): Promise<MdxEngine> {
+export async function createMdxEngine(model: AudioModel, store: ModelFileReader): Promise<MdxEngine> {
   const file = model.files.find((f) => f.name.endsWith(".onnx")) ?? model.files[0];
   if (!file) throw new Error(`${model.name}: no model file in catalog.`);
   const bytes = await store.readFile(model.id, file.name);

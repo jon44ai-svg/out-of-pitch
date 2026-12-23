@@ -91,6 +91,25 @@ async function opfsDir(modelId: string): Promise<FileSystemDirectoryHandle | nul
   }
 }
 
+/**
+ * OPFS-only model read, usable from the separation worker (roadmap #1):
+ * `navigator.storage.getDirectory()` works in dedicated workers, so model
+ * bytes normally never cross postMessage. The in-memory fallback map above
+ * is main-thread-only; when OPFS is unavailable the client posts the bytes.
+ */
+export async function readModelFileOpfs(
+  modelId: string, fileName: string,
+): Promise<ArrayBuffer | null> {
+  const dir = await opfsDir(modelId);
+  if (!dir) return null;
+  try {
+    const handle = await dir.getFileHandle(fileName);
+    return await (await handle.getFile()).arrayBuffer();
+  } catch {
+    return null;
+  }
+}
+
 export class ModelStore {
   readonly persistent: boolean;
 
@@ -117,14 +136,7 @@ export class ModelStore {
   async readFile(modelId: string, fileName: string): Promise<ArrayBuffer | null> {
     const mem = memoryFiles.get(this.key(modelId, fileName));
     if (mem) return mem;
-    const dir = await opfsDir(modelId);
-    if (!dir) return null;
-    try {
-      const handle = await dir.getFileHandle(fileName);
-      return await (await handle.getFile()).arrayBuffer();
-    } catch {
-      return null;
-    }
+    return readModelFileOpfs(modelId, fileName);
   }
 
   private async writeFile(modelId: string, fileName: string, data: ArrayBuffer): Promise<void> {
