@@ -19,6 +19,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Version bump guard
+        env: { GITHUB_TOKEN: "${{ github.token }}" }
+        run: node scripts/check-version-bump.mjs
       - run: npm ci
       - run: npm run typecheck
       - run: npm test

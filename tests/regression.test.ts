@@ -67,3 +67,12 @@ describe("no Android-default components (bug #7 screenshots)", () => {
     expect(css).toContain(".hidden-file { display: none !important");
   });
 });
+
+describe("downloadBlob (log export bug)", () => {
+  it("appends anchor to DOM before click", async () => {
+    const fs = await import("node:fs");
+    const src = fs.readFileSync("src/audio/audio.ts", "utf8");
+    expect(src.indexOf("document.body.append(a)")).toBeLessThan(src.indexOf("a.click()"));
+    expect(src).toContain("a.remove()");
+  });
+});
