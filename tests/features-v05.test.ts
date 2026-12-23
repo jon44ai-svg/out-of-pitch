@@ -44,3 +44,12 @@ describe("v0.5 features", () => {
     expect(read("companion/server.mjs")).toContain("/youtube/suggest");
   });
 });
+
+describe("companion downloads", () => {
+  it("ships Android/iPhone/computer companion files + UI links", () => {
+    for (const f of ["companion-termux.zsh", "README-ANDROID.txt", "README-IPHONE.txt", "server.mjs"]) {
+      expect(read(`public/companion/${f}`).length).toBeGreaterThan(50);
+    }
+    expect(read("src/ui/app.ts")).toContain("Download the companion");
+  });
+});

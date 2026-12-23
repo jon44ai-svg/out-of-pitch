@@ -861,6 +861,31 @@ export class App {
   }
 
   // ---------- YouTube ----------
+
+  /** Companion downloads per platform (Android Termux, iPhone guidance, computer). */
+  private companionDownloads(): HTMLElement {
+    const box = el("div", "monitor");
+    box.append(el("h3", "", "Download the companion"));
+    const base = import.meta.env.BASE_URL;
+    const links: [string, string, string][] = [
+      ["Android (Termux script)", `${base}companion/companion-termux.zsh`, "companion-termux.zsh"],
+      ["Android instructions", `${base}companion/README-ANDROID.txt`, "README-ANDROID.txt"],
+      ["iPhone / iPad instructions", `${base}companion/README-IPHONE.txt`, "README-IPHONE.txt"],
+      ["Computer (server.mjs)", `${base}companion/server.mjs`, "server.mjs"],
+      ["Computer instructions", `${base}companion/README-COMPUTER.txt`, "README-COMPUTER.txt"],
+    ];
+    const row = el("div", "row");
+    for (const [label, href, name] of links) {
+      const a = el("a", "download-link", label);
+      a.href = href; a.download = name;
+      row.append(a);
+    }
+    box.append(row, el("p", "meta",
+      "Android: run the script in Termux on the same phone. iPhone: iOS cannot run a background " +
+      "localhost companion — use the computer companion or upload files in Studio (everything else works)."));
+    return box;
+  }
+
   private youtubeView(): HTMLElement {
     const section = el("section", "card");
     section.append(el("h2", "", "YouTube source (via companion)"));
@@ -870,6 +895,7 @@ export class App {
       "sample rate, size — and you choose. Start it with `npm run companion` (phone: `zsh companion/termux.zsh`). " +
       "Uploads, models, separation and pitch need no companion."));
 
+    section.append(this.companionDownloads());
     const results = el("div");
     const formatsBox = el("div");
 
