@@ -13,6 +13,7 @@ import {
 } from "../storage/audioLibrary";
 import { downloadYoutubeAudio, fetchYoutubeFormats, rankFormats } from "../youtube/companion";
 import { currentCapabilities } from "../runtime/capabilities";
+import { confirmDialog, createFileButton, createPicker } from "./controls";
 
 type View = "studio" | "library" | "youtube" | "settings";
 
@@ -162,7 +163,8 @@ export class App {
       return false;
     }
     if (this.settings.downloadPolicy === "ask") {
-      const ok = confirm(`Download ${model.name}?\n\nSize: ${size}\nLicense: ${model.license}\nFiles: ${model.files.map((f) => f.name).join(", ")}`);
+      const ok = await confirmDialog(`Download ${model.name}?`,
+        `Size: ${size}\nLicense: ${model.license}\nFiles: ${model.files.map((f) => f.name).join(", ")}`);
       if (!ok) return false;
     }
     this.abort = new AbortController();
@@ -227,33 +229,31 @@ export class App {
     //    model switches, view switches, and reloads.
     section.append(el("h3", "", "1 · Song"));
     if (this.songs.length) {
-      const songSelect = el("select");
-      songSelect.setAttribute("aria-label", "Saved songs (already uploaded)");
-      const none = el("option", "", "— select a saved song —");
-      none.value = "";
-      songSelect.append(none);
-      for (const song of this.songs) {
-        const option = el("option", "",
-          `${song.title} — ${sizeLabel(song.sizeBytes)}${song.durationSec ? ` · ${song.durationSec.toFixed(0)}s` : ""} · ${song.origin}`);
-        option.value = song.id;
-        songSelect.append(option);
-      }
-      songSelect.value = this.selectedSongId ?? "";
-      songSelect.onchange = async () => {
-        const song = this.songs.find((s) => s.id === songSelect.value);
-        if (!song) return;
-        if (song.id === this.selectedSongId && this.source) {
-          this.status = `"${song.title}" is already selected.`;
+      const songPicker = createPicker({
+        ariaLabel: "Saved songs (already uploaded)",
+        value: this.selectedSongId ?? "",
+        placeholder: "— select a saved song —",
+        options: this.songs.map((song) => ({
+          value: song.id,
+          label: song.title,
+          hint: `${sizeLabel(song.sizeBytes)}${song.durationSec ? ` · ${song.durationSec.toFixed(0)}s` : ""} · ${song.origin}`,
+        })),
+        onChange: async (value) => {
+          const song = this.songs.find((x) => x.id === value);
+          if (!song) return;
+          if (song.id === this.selectedSongId && this.source) {
+            this.status = `"${song.title}" is already selected.`;
+            this.render();
+            return;
+          }
+          this.status = `Loading "${song.title}"…`;
+          this.renderStatus();
+          await this.loadSong(song, { keepStems: false });
           this.render();
-          return;
-        }
-        this.status = `Loading "${song.title}"…`;
-        this.renderStatus();
-        await this.loadSong(song, { keepStems: false });
-        this.render();
-      };
-      const songLabel = el("label", "field", `Saved songs — already uploaded (${this.songs.length}${this.audioLibrary.persistent ? ", kept on this device" : ", session-only: no OPFS in this browser"})`);
-      songLabel.append(songSelect);
+        },
+      });
+      const songLabel = el("div", "field", `Saved songs — already uploaded (${this.songs.length}${this.audioLibrary.persistent ? ", kept on this device" : ", session-only: no OPFS in this browser"})`);
+      songLabel.append(songPicker);
       section.append(songLabel);
       if (this.selectedSongId) {
         const remove = el("button", "", "Remove selected song from library");
@@ -273,26 +273,24 @@ export class App {
       section.append(el("p", "meta", "No saved songs yet — upload one below and it will stay here, selectable, even after switching models or reloading."));
     }
 
-    const upload = el("input");
-    upload.type = "file";
-    upload.accept = "audio/*,.wav,.mp3,.flac,.ogg,.opus,.m4a,.webm";
-    upload.onchange = async () => {
-      const file = upload.files?.[0];
-      if (!file) return;
-      this.status = `Decoding ${file.name}…`;
-      this.render();
-      try {
-        await this.saveAndSelect(file, file.name, `upload · ${sizeLabel(file.size)}`);
-        if (!this.status.startsWith("Loaded, but")) {
-          this.status = `Loaded and saved "${file.name}": ${this.source!.durationSec.toFixed(1)}s, decoded to 44.1 kHz stereo. It is now in Saved songs above.`;
+    const uploadLabel = el("div", "field", "…or upload a new music file");
+    uploadLabel.append(createFileButton({
+      label: "Upload a music file…",
+      accept: "audio/*,.wav,.mp3,.flac,.ogg,.opus,.m4a,.webm",
+      onFile: async (file) => {
+        this.status = `Decoding ${file.name}…`;
+        this.render();
+        try {
+          await this.saveAndSelect(file, file.name, `upload · ${sizeLabel(file.size)}`);
+          if (!this.status.startsWith("Loaded, but")) {
+            this.status = `Loaded and saved "${file.name}": ${this.source!.durationSec.toFixed(1)}s, decoded to 44.1 kHz stereo. It is now in Saved songs above.`;
+          }
+        } catch (err) {
+          this.status = `Could not decode that file: ${err instanceof Error ? err.message : String(err)}`;
         }
-      } catch (err) {
-        this.status = `Could not decode that file: ${err instanceof Error ? err.message : String(err)}`;
-      }
-      this.render();
-    };
-    const uploadLabel = el("label", "field", "…or upload a new music file");
-    uploadLabel.append(upload);
+        this.render();
+      },
+    }));
     section.append(uploadLabel);
 
     if (this.source) {
@@ -302,38 +300,56 @@ export class App {
     // 2) Model selector — switching it must never clear the song/stems.
     section.append(el("h3", "", "2 · Separation model"));
     const separationModels = this.catalog.filter((m) => m.task === "separation");
-    const select = el("select");
-    select.setAttribute("aria-label", "Separation model");
-    for (const model of separationModels) {
-      const option = el("option", "", `${model.name} — ${modelSizeLabel(model)}${isRunnable(model.engine) ? "" : " (engine pending)"}${this.readyIds.has(model.id) ? " · downloaded" : ""}`);
-      option.value = model.id;
-      select.append(option);
-    }
+    const runnable = separationModels.filter((m) => isRunnable(m.engine));
+    const pending = separationModels.filter((m) => !isRunnable(m.engine));
     const active = this.activeModel("separation");
-    if (active) select.value = active.id;
-    select.onchange = () => {
-      const model = this.catalog.find((m) => m.id === select.value);
-      if (!model) return;
-      setActiveModel("separation", model.id);
-      this.status = this.source
-        ? `Model: ${model.name} (${modelSizeLabel(model)}). Song kept: "${this.source.title}"${this.stems.length ? " (existing stems kept until you re-separate)" : ""}.`
-        : `Model: ${model.name} (${modelSizeLabel(model)}). Now select or upload a song above.`;
-      this.render();
-    };
-    const modelLabel = el("label", "field", "Separation model");
-    modelLabel.append(select);
+    // Bug #3: runnable and catalogued-only models were mixed in one native
+    // dropdown, so most entries looked broken. Now: custom in-app picker,
+    // runnable models selectable, the rest grouped below, disabled, with
+    // the reason and size visible before you tap anything.
+    const modelPicker = createPicker({
+      ariaLabel: "Separation model",
+      value: active?.id ?? "",
+      placeholder: "— select a separation model —",
+      options: [
+        ...runnable.map((model) => ({
+          value: model.id,
+          label: model.name,
+          hint: `${modelSizeLabel(model)}${model.stems?.length ? ` · ${model.stems.join("/")}` : ""}${this.readyIds.has(model.id) ? " · downloaded" : ""}`,
+          group: "Works in this browser",
+        })),
+        ...pending.map((model) => ({
+          value: model.id,
+          label: model.name,
+          hint: `${modelSizeLabel(model)} · engine not wired up yet — cannot separate here today`,
+          disabled: true,
+          group: "Catalogued — not runnable yet",
+        })),
+      ],
+      onChange: (value) => {
+        const model = this.catalog.find((m) => m.id === value);
+        if (!model) return;
+        setActiveModel("separation", model.id);
+        this.status = this.source
+          ? `Model: ${model.name} (${modelSizeLabel(model)}). Song kept: "${this.source.title}"${this.stems.length ? " (existing stems kept until you re-separate)" : ""}.`
+          : `Model: ${model.name} (${modelSizeLabel(model)}). Now select or upload a song above.`;
+        this.render();
+      },
+    });
+    const modelLabel = el("div", "field", "Separation model");
+    modelLabel.append(modelPicker);
     section.append(modelLabel);
-    const chosen = this.catalog.find((m) => m.id === select.value);
+    const chosen = active;
     if (chosen?.sizeNote) section.append(el("p", "meta", `Size: ${modelSizeLabel(chosen)} — ${chosen.sizeNote}`));
     if (chosen && !isRunnable(chosen.engine)) {
       section.append(el("p", "meta",
         `${chosen.name} is catalogued (${modelSizeLabel(chosen)}) but its engine is not wired up in this PWA yet, so it cannot separate here today. ` +
-        `Your song stays selected above — switch to Spleeter 2-stem or UVR MDX-Net to separate now.`));
+        `Your song stays selected above — pick a model under "Works in this browser" to separate now.`));
     }
 
     const separate = el("button", "primary", "Separate into stems");
     separate.disabled = !this.source || !chosen || !isRunnable(chosen.engine);
-    separate.onclick = () => void this.runSeparation(select.value);
+    separate.onclick = () => { if (chosen) void this.runSeparation(chosen.id); };
     const cancel = el("button", "", "Cancel");
     cancel.onclick = () => this.abort?.abort();
     const row = el("div", "row");
@@ -471,39 +487,38 @@ export class App {
     const search = el("input");
     search.type = "search";
     search.placeholder = "Search models (name, task, license, stem…)";
-    const taskSelect = el("select");
-    const all = el("option", "", "All tasks");
-    all.value = "all";
-    taskSelect.append(all);
-    (Object.keys(TASK_LABELS) as ModelTask[]).forEach((task) => {
-      const option = el("option", "", TASK_LABELS[task]);
-      option.value = task;
-      taskSelect.append(option);
-    });
+    let taskFilter: ModelTask | "all" = "all";
     const list = el("div", "model-list");
     const drawList = () => {
       list.replaceChildren();
-      const models = searchModels(this.catalog, search.value, taskSelect.value as ModelTask | "all");
+      const models = searchModels(this.catalog, search.value, taskFilter);
       if (!models.length) list.append(el("p", "meta", "No models match."));
       for (const model of models) list.append(this.modelCard(model));
     };
     search.oninput = drawList;
-    taskSelect.onchange = drawList;
+    const taskPicker = createPicker({
+      ariaLabel: "Filter by task",
+      value: "all",
+      placeholder: "All tasks",
+      options: [
+        { value: "all", label: "All tasks" },
+        ...(Object.keys(TASK_LABELS) as ModelTask[]).map((task) => ({ value: task, label: TASK_LABELS[task] })),
+      ],
+      onChange: (value) => { taskFilter = value as ModelTask | "all"; drawList(); },
+    });
     const controls = el("div", "row");
-    controls.append(search, taskSelect);
+    controls.append(search, taskPicker);
     section.append(controls, list);
 
     section.append(el("h3", "", "Import model CSV"));
     section.append(el("p", "meta",
       "Columns: id,name,task,runtime,license,engine,sample_rate,stems,homepage,description,files,notes,size_bytes,size_note. " +
       "Imported rows merge by id. Download policy in Settings decides whether files download automatically, ask first, or never."));
-    const csvFile = el("input");
-    csvFile.type = "file";
-    csvFile.accept = ".csv,text/csv";
-    csvFile.onchange = async () => {
-      const file = csvFile.files?.[0];
-      if (file) await this.importCsv(await file.text());
-    };
+    const csvFile = createFileButton({
+      label: "Import CSV file…",
+      accept: ".csv,text/csv",
+      onFile: async (file) => { await this.importCsv(await file.text()); },
+    });
     const csvText = el("textarea");
     csvText.placeholder = "…or paste CSV here";
     csvText.rows = 5;
@@ -538,7 +553,8 @@ export class App {
     } else if (downloadable.length && this.settings.downloadPolicy === "ask") {
       const total = downloadable.reduce((sum, m) => sum + totalSizeBytes(m), 0);
       const known = downloadable.every(hasKnownSize);
-      if (confirm(`Download ${downloadable.length} imported model(s) now?\nTotal: ${known ? sizeLabel(total) : "unknown (some sizes missing)"}`)) {
+      if (await confirmDialog(`Download ${downloadable.length} imported model(s) now?`,
+        `Total: ${known ? sizeLabel(total) : "unknown (some sizes missing)"}`)) {
         for (const model of downloadable) {
           if (await this.ensureDownloaded(model)) continue;
           break;
@@ -580,7 +596,7 @@ export class App {
       };
       row.append(remove);
     }
-    if (!active) {
+    if (!active && (model.task !== "separation" || isRunnable(model.engine))) {
       const setActive = el("button", "", `Use for ${TASK_LABELS[model.task]}`);
       setActive.onclick = () => {
         setActiveModel(model.task, model.id);
@@ -679,23 +695,24 @@ export class App {
   private settingsView(): HTMLElement {
     const section = el("section", "card");
     section.append(el("h2", "", "Settings"));
-    const policy = el("select");
-    ([["ask", "Ask before downloading models (show size first)"],
-      ["always", "Download automatically"],
-      ["never", "Never download"]] as const).forEach(([value, label]) => {
-      const option = el("option", "", label);
-      option.value = value;
-      policy.append(option);
+    const policyPicker = createPicker({
+      ariaLabel: "Model downloads",
+      value: this.settings.downloadPolicy,
+      placeholder: "Download policy",
+      options: [
+        { value: "ask", label: "Ask before downloading models (show size first)" },
+        { value: "always", label: "Download automatically" },
+        { value: "never", label: "Never download" },
+      ],
+      onChange: (value) => {
+        this.settings.downloadPolicy = value as Settings["downloadPolicy"];
+        saveSettings(this.settings);
+        this.status = `Download policy: ${value}.`;
+        this.render();
+      },
     });
-    policy.value = this.settings.downloadPolicy;
-    policy.onchange = () => {
-      this.settings.downloadPolicy = policy.value as Settings["downloadPolicy"];
-      saveSettings(this.settings);
-      this.status = `Download policy: ${policy.value}.`;
-      this.render();
-    };
-    const policyLabel = el("label", "field", "Model downloads");
-    policyLabel.append(policy);
+    const policyLabel = el("div", "field", "Model downloads");
+    policyLabel.append(policyPicker);
     section.append(policyLabel);
 
     const companion = el("input");

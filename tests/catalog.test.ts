@@ -22,6 +22,16 @@ describe("bundled models.csv", () => {
     expect(totalSizeBytes(mdx)).toBe(66762490);
   });
 
+  it("marks Spleeter 4-stem runnable with 4 stem files (bug #3)", () => {
+    const spleeter4 = models.find((m) => m.id === "spleeter-4stems-fp16")!;
+    expect(spleeter4.engine).toBe("spleeter");
+    expect(spleeter4.stems).toEqual(["vocals", "drums", "bass", "other"]);
+    expect(spleeter4.files).toHaveLength(4);
+    const runnable = models.filter((m) => m.engine).map((m) => m.id);
+    expect(runnable).toEqual(expect.arrayContaining(
+      ["spleeter-2stems-fp16", "uvr-mdx-net-voc-ft", "spleeter-4stems-fp16"]));
+  });
+
   it("covers every model Jon listed", () => {
     const names = models.map((m) => m.name.toLowerCase()).join(" ");
     for (const needle of ["bs-roformer", "mel-band", "htdemucs", "mdx", "sam audio", "spleeter", "rvc", "seed-vc", "so-vits", "rubber band", "stable audio", "audioldm"]) {

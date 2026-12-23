@@ -1,6 +1,6 @@
 /* out-of-pitch service worker: app shell cache-first, runtime cache for
    CDN (ONNX Runtime) and model catalog. Model files themselves live in OPFS. */
-const CACHE = "out-of-pitch-v3";
+const CACHE = "out-of-pitch-v4";
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE).then((cache) => cache.addAll(["./", "./index.html", "./manifest.webmanifest", "./icon.svg", "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png", "./apple-touch-icon.png", "./models.csv"])),

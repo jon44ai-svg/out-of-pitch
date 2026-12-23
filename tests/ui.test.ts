@@ -18,17 +18,31 @@ describe("PWA shell (jsdom)", () => {
     expect(root.textContent).toContain("Separate into stems");
     // Bug #1: separate saved-song selector + model sizes in the model selector.
     expect(root.textContent).toContain("No saved songs yet");
-    const modelSelect = root.querySelector('select[aria-label="Separation model"]') as HTMLSelectElement;
-    const options = [...modelSelect.options];
+    // Bug #3: no Android-default widgets — custom in-app picker, grouped
+    // runnable vs catalogued-only, dead models disabled with the reason.
+    expect(root.querySelector("select")).toBeNull();
+    for (const input of root.querySelectorAll('input[type="file"]')) {
+      expect(input.classList.contains("hidden-file")).toBe(true);
+    }
+    const modelButton = root.querySelector('button[aria-label="Separation model"]') as HTMLButtonElement;
+    expect(modelButton).not.toBeNull();
+    modelButton.click();
+    expect(root.textContent).toContain("Works in this browser");
+    expect(root.textContent).toContain("Catalogued — not runnable yet");
+    const options = [...root.querySelectorAll(".picker-option")] as HTMLButtonElement[];
     const htdemucs = options.find((o) => o.textContent?.includes("HTDemucs 4-stem"))!;
     expect(htdemucs).toBeDefined();
-    expect(htdemucs.disabled).toBe(false);
+    expect(htdemucs.disabled).toBe(true);
     expect(htdemucs.textContent).toContain("~135.0 MiB");
+    expect(htdemucs.textContent).toContain("engine not wired up yet");
     expect(options.every((o) => !o.textContent?.includes("size unknown"))).toBe(true);
-    modelSelect.value = htdemucs.value;
-    modelSelect.dispatchEvent(new Event("change"));
-    expect(root.textContent).toContain("engine is not wired up");
+    // Spleeter 4-stem is runnable now (bug #3), not a dead entry.
+    const spleeter4 = options.find((o) => o.textContent?.includes("Spleeter 4-stem"))!;
+    expect(spleeter4.disabled).toBe(false);
+    spleeter4.click();
     expect(root.textContent).toContain("No saved songs yet");
+    expect((root.querySelector('button[aria-label="Separation model"]') as HTMLButtonElement).textContent)
+      .toContain("Spleeter 4-stem");
 
     const libraryTab = [...root.querySelectorAll(".tab")].find((t) => t.textContent === "Library") as HTMLButtonElement;
     libraryTab.click();

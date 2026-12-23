@@ -6,7 +6,7 @@ YouTube source, which goes through a small local companion (see below).
 
 **Live:** https://jon44ai-svg.github.io/out-of-pitch/ (GitHub Pages, deployed by Actions on every push to `main`)
 
-## What it does (v0.2)
+## What it does (v0.3)
 
 - **Studio** — pick a song from **Saved songs** (every upload / YouTube fetch
   is kept in OPFS and stays selectable across model switches and reloads;
@@ -30,8 +30,13 @@ YouTube source, which goes through a small local companion (see below).
 ## Runnable today vs catalogued
 
 Runnable in-browser now (ONNX Runtime Web, WebGPU→WASM, engines ported from
-Jon's Grayjay fork): **Spleeter 2-stem fp16** (37.5 MiB, MIT) and
-**UVR MDX-Net Voc_FT** (63.7 MiB). The rest of the catalog — BS-RoFormer,
+Jon's Grayjay fork): **Spleeter 2-stem fp16** (37.5 MiB, MIT),
+**Spleeter 4-stem fp16** (vocals/drums/bass/other, ~75 MiB, MIT weights /
+Apache-2.0 ONNX export) and **UVR MDX-Net Voc_FT** (63.7 MiB). The Studio
+model picker groups these under "Works in this browser"; catalogued-only
+models sit below, disabled, with size + reason. All controls are in-app
+(custom pickers/dialogs/sliders — no Android-default widgets; only the OS
+file picker itself is the system's, as browsers require). The rest of the catalog — BS-RoFormer,
 Mel-Band RoFormer, HTDemucs, SAM Audio, RVC, Seed-VC, So-VITS-SVC, Rubber
 Band, Stable Audio, AudioLDM — is managed/listed with verified sizes and
 licenses where known; see `docs/research/model-catalog.md` for which are

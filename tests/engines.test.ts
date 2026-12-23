@@ -44,6 +44,7 @@ function stereoSine(seconds: number): Float32Array {
 const spleeterModel: AudioModel = {
   id: "spleeter-test", name: "Spleeter", task: "separation", description: "",
   runtime: "browser", license: "MIT", homepage: "", engine: "spleeter",
+  stems: ["vocals", "accompaniment"],
   files: [
     { name: "vocals.fp16.onnx", url: "u", sizeBytes: 1 },
     { name: "accompaniment.fp16.onnx", url: "u", sizeBytes: 1 },
@@ -69,6 +70,31 @@ describe("Spleeter engine (mocked ORT)", () => {
       expect(peak).toBeGreaterThan(0.05);
       expect(peak).toBeLessThanOrEqual(1);
     }
+    await engine.dispose();
+  });
+});
+
+describe("Spleeter 4-stem engine (mocked ORT, bug #3)", () => {
+  it("separates into vocals/drums/bass/other at input length", async () => {
+    const model4: AudioModel = {
+      ...spleeterModel, id: "spleeter-4-test", name: "Spleeter 4-stem",
+      stems: ["vocals", "drums", "bass", "other"],
+      files: ["vocals", "drums", "bass", "other"].map((stem) => ({
+        name: `${stem}.fp16.onnx`, url: "u", sizeBytes: 1,
+      })),
+    };
+    const engine = await createSpleeterEngine(model4, fakeStore);
+    const pcm = stereoSine(3);
+    const stems = await engine.separate(pcm, 44100, () => undefined);
+    expect(stems.map((s) => s.name)).toEqual(["vocals", "drums", "bass", "other"]);
+    for (const stem of stems) expect(stem.pcm.length).toBe(pcm.length);
+    // Masks sum to 1 at every bin, so stems reconstruct the mix (mid-file).
+    let maxErr = 0;
+    for (let i = 44100; i < 88200; i++) {
+      const sum = stems.reduce((acc, stem) => acc + stem.pcm[i], 0);
+      maxErr = Math.max(maxErr, Math.abs(sum - pcm[i]));
+    }
+    expect(maxErr).toBeLessThan(0.05);
     await engine.dispose();
   });
 });
