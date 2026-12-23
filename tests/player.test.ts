@@ -12,10 +12,10 @@ import {
 class FakeSource implements BufferSourceLike {
   buffer: unknown = null;
   onended: (() => void) | null = null;
-  starts: { when: number; offset: number }[] = [];
+  starts: { when: number; offset: number; duration?: number }[] = [];
   stopped = false;
   connect(node: unknown): unknown { return node; }
-  start(when = 0, offset = 0): void { this.starts.push({ when, offset }); }
+  start(when = 0, offset = 0, duration?: number): void { this.starts.push({ when, offset, duration }); }
   stop(): void { this.stopped = true; this.onended?.(); }
 }
 
@@ -45,13 +45,15 @@ const track = (seconds: number, gain = 1): PlayerTrack => ({
 function makePlayer() {
   const ctx = new FakeContext();
   const changes = vi.fn();
+  const regionCleared = vi.fn();
   const player = new PlayerEngine({
     createContext: () => ctx,
     getTracks: (mode) => (mode === "original" ? [track(60)] : [track(60, 0.5), track(60, 0.8)]),
     onChange: changes,
+    onLoopRegionCleared: regionCleared,
   });
   player.load("Song A", 60);
-  return { ctx, player, changes };
+  return { ctx, player, changes, regionCleared };
 }
 
 describe("PlayerEngine", () => {
@@ -159,6 +161,58 @@ describe("PlayerEngine", () => {
     expect(player.mode).toBe("original");
     expect(player.positionSec()).toBe(0);
     expect(player.durationSec).toBe(30);
+  });
+});
+
+describe("loop region (roadmap #4)", () => {
+  it("sources are capped at region end; onended restarts at region start", async () => {
+    const { ctx, player } = makePlayer();
+    await player.setLoopRegion({ startSec: 10, endSec: 20 });
+    expect(player.loopRegionOn).toBe(true);
+    await player.play(); // outside region -> starts at 10
+    expect(ctx.sources.at(-1)!.starts[0]).toMatchObject({ offset: 10, duration: 10 });
+    ctx.sources.at(-1)!.onended?.();
+    await vi.waitFor(() => expect(ctx.sources.length).toBeGreaterThan(1));
+    expect(player.state).toBe("playing");
+    expect(ctx.sources.at(-1)!.starts[0]).toMatchObject({ offset: 10, duration: 10 });
+    player.stop();
+  });
+
+  it("region beats whole-song loop; toggle off keeps region, uncaps sources", async () => {
+    const { ctx, player } = makePlayer();
+    player.setLoop(true);
+    await player.setLoopRegion({ startSec: 5, endSec: 15 });
+    await player.play();
+    ctx.sources.at(-1)!.onended?.();
+    await vi.waitFor(() => expect(ctx.sources.at(-1)!.starts[0].offset).toBe(5));
+    await player.setLoopRegionOn(false);
+    expect(player.loopRegion).toEqual({ startSec: 5, endSec: 15 });
+    expect(ctx.sources.at(-1)!.starts[0].duration).toBeUndefined();
+    player.stop();
+  });
+
+  it("seek inside keeps region, seek outside clears + notifies", async () => {
+    const { player, regionCleared } = makePlayer();
+    await player.setLoopRegion({ startSec: 10, endSec: 20 });
+    await player.play();
+    await player.seek(12);
+    expect(player.loopRegion).toEqual({ startSec: 10, endSec: 20 });
+    expect(regionCleared).not.toHaveBeenCalled();
+    await player.seek(30);
+    expect(player.loopRegion).toBeNull();
+    expect(player.loopRegionOn).toBe(false);
+    expect(regionCleared).toHaveBeenCalledTimes(1);
+    player.stop();
+  });
+
+  it("load() clears region; tiny region rejected", async () => {
+    const { player } = makePlayer();
+    await player.setLoopRegion({ startSec: 10, endSec: 10.05 });
+    expect(player.loopRegion).toBeNull();
+    await player.setLoopRegion({ startSec: 10, endSec: 20 });
+    player.load("Song B", 30);
+    expect(player.loopRegion).toBeNull();
+    expect(player.loopRegionOn).toBe(false);
   });
 });
 

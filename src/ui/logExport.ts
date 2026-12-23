@@ -1,3 +1,4 @@
+import { isNativeApp, platformWords } from "./platform";
 import { downloadBlob } from "../audio/audio";
 
 /**
@@ -18,7 +19,7 @@ export async function shareLogs(
   text: string,
   nav: ShareNavigator = navigator as ShareNavigator,
 ): Promise<string> {
-  if (!nav.share) return "Share is not available in this browser — copy the logs below instead.";
+  if (!nav.share) return `Share is not available in ${platformWords(isNativeApp()).here} — copy the logs below instead.`;
   const file = new File([text], LOG_FILE_NAME, { type: "text/plain" });
   try {
     if (nav.canShare?.({ files: [file] })) {

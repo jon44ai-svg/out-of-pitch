@@ -222,3 +222,34 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 .player-seek-row { margin: 4px 0 0; flex-wrap: nowrap; }
 .player-seek { flex: 1; min-width: 0; padding: 0; }
 .player-time { font-variant-numeric: tabular-nums; color: var(--muted); min-width: 44px; text-align: center; }
+
+/* Waveform + loop region (roadmap #4) */
+.waveform {
+  position: relative; width: 100%; border-radius: 10px; overflow: hidden;
+  background: var(--surface-2); border: 1px solid var(--border);
+  margin: 8px 0 2px; cursor: pointer; user-select: none;
+  -webkit-user-select: none; -webkit-tap-highlight-color: transparent;
+}
+.waveform-select { height: 56px; touch-action: none; }
+.waveform-tap { height: 48px; touch-action: pan-y; flex: 1 1 100%; }
+.waveform.dimmed { opacity: 0.45; }
+.waveform-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.waveform-played {
+  position: absolute; left: 0; top: 0; bottom: 0; width: 0;
+  background: var(--accent); opacity: 0.16; pointer-events: none;
+}
+.waveform-region {
+  position: absolute; top: 0; bottom: 0; pointer-events: none;
+  background: var(--accent); opacity: 0.22;
+  border-left: 2px solid var(--accent); border-right: 2px solid var(--accent);
+  box-sizing: border-box;
+}
+.waveform-playhead {
+  position: absolute; left: 0; top: 0; bottom: 0; width: 2px;
+  background: var(--text); pointer-events: none; will-change: transform;
+}
+.player-loop-row { margin: 6px 0 2px; align-items: center; }
+.player-loop-row button.active {
+  background: var(--accent); color: #1a1230; font-weight: 700; border-color: transparent;
+}
+.player-region-label { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 0.9rem; }

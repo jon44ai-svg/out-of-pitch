@@ -32,8 +32,11 @@ import {
 import { copyLogs, downloadLogs, shareLogs } from "./logExport";
 import {
   PlayerEngine, formatTime, wireMediaSession,
-  type AudioContextLike, type MediaSessionLike, type PlayerTrack, type PreviewMode,
+  type AudioContextLike, type LoopRegion, type MediaSessionLike, type PlayerTrack, type PreviewMode,
 } from "./player";
+import { computePeaks, loadCachedPeaks, saveCachedPeaks } from "../audio/peaks";
+import { createWaveform, updateWaveformPosition, updateWaveformRegion } from "./waveform";
+import { isNativeApp, platformWords } from "./platform";
 
 type View = "studio" | "songs" | "library" | "youtube" | "settings";
 
@@ -67,6 +70,15 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text 
 
 export class App {
   private root: HTMLElement;
+  // Same bundle, two shells: GitHub Pages PWA vs Capacitor APK. Wording
+  // follows the shell (Jon: UI must realize it is a mobile app).
+  private nativeApp = isNativeApp();
+  private words = platformWords(this.nativeApp);
+  // Waveform peaks: stem PCM -> peaks (in-memory); original also OPFS.
+  private peaksCache = new WeakMap<Float32Array, Float32Array>();
+  private peaksPending = new WeakSet<Float32Array>();
+  private waveformRaf: number | null = null;
+  private loopDraft: { a?: number; b?: number } = {};
   private store = new ModelStore();
   private settings: Settings = loadSettings();
   private catalog: AudioModel[] = [];
@@ -84,6 +96,11 @@ export class App {
     getTracks: (mode) => this.playerTracks(mode),
     onChange: () => { this.syncMediaSession(); this.syncPlayerUi(); },
     onTick: () => this.syncPlayerUi(),
+    onLoopRegionCleared: () => {
+      this.loopDraft = {};
+      this.status = "Loop region cleared (seeked outside it).";
+      this.renderStatus();
+    },
   });
   private syncMediaSession: () => void = () => undefined;
   private playerScrubbing = false;
@@ -178,12 +195,46 @@ export class App {
     if (this.player.mode === "stems") void this.player.refresh();
   }
 
+  /**
+   * Peaks for a PCM buffer, or null while computing (chunked, then a
+   * re-render swaps the placeholder for the real waveform). Original
+   * song peaks round-trip through the OPFS cache keyed by song id.
+   */
+  private ensurePeaks(pcm: Float32Array, songId?: string | null): Float32Array | null {
+    const cached = this.peaksCache.get(pcm);
+    if (cached) return cached;
+    if (!this.peaksPending.has(pcm)) {
+      this.peaksPending.add(pcm);
+      void (async () => {
+        let peaks = songId ? await loadCachedPeaks(songId) : null;
+        if (!peaks) {
+          peaks = await computePeaks(pcm);
+          if (songId) void saveCachedPeaks(songId, peaks);
+        }
+        this.peaksCache.set(pcm, peaks);
+        this.peaksPending.delete(pcm);
+        this.render();
+      })();
+    }
+    return null;
+  }
+
+  private applyLoopRegion(region: LoopRegion | null): void {
+    this.loopDraft = region ? { a: region.startSec, b: region.endSec } : {};
+    this.status = region
+      ? `Loop region ${formatTime(region.startSec)}–${formatTime(region.endSec)} — playback wraps there.`
+      : "Loop region cleared.";
+    void this.player.setLoopRegion(region).then(() => this.syncPlayerUi());
+    this.renderStatus();
+    this.syncPlayerUi();
+  }
+
   async init(): Promise<void> {
     // Capture Chrome's install prompt so we can offer a real Install button.
     // Firefox Android does not fire this and only offers a home-screen
     // shortcut for PWAs (browser limitation, bug #2) — the button simply
     // won't appear there.
-    window.addEventListener("beforeinstallprompt", (event) => {
+    if (!this.nativeApp) window.addEventListener("beforeinstallprompt", (event) => {
       event.preventDefault();
       this.installPrompt = event as unknown as { prompt(): Promise<void> };
       this.render();
@@ -267,7 +318,7 @@ export class App {
       saveSelectedSongId(song.id);
     } catch (err) {
       // Quota etc.: song still usable this session, just not re-selectable later.
-      this.status = `Loaded, but could not save to the song library (${err instanceof Error ? err.message : String(err)}). It will not survive a reload.`;
+      this.status = `Loaded, but could not save to the song library (${err instanceof Error ? err.message : String(err)}). It will not survive ${this.words.surviveRestart}.`;
     }
   }
 
@@ -327,7 +378,7 @@ export class App {
     }
     if (isCompanionModel(model)) {
       this.status = `${model.name} runs on your companion — its weights (${modelSizeLabel(model)}) ` +
-        `download there on first run, nothing to download in this browser. License: ${model.license}.`;
+        `download there on first run, nothing to download in ${this.words.here}. License: ${model.license}.`;
       this.render();
       return false;
     }
@@ -385,7 +436,7 @@ export class App {
     document.documentElement.classList.toggle("no-anim", !this.settings.animations);
     this.root.replaceChildren();
     const header = el("header", "app-header");
-    header.append(el("h1", "", "out-of-pitch"), el("p", "tagline", `models · stems · pitch — local in your browser · v${APP_VERSION}`));
+    header.append(el("h1", "", "out-of-pitch"), el("p", "tagline", `${this.words.tagline} · v${APP_VERSION}`));
     if (this.installPrompt) {
       const install = el("button", "primary install-btn", "Install app");
       install.onclick = async () => {
@@ -449,7 +500,7 @@ export class App {
           this.render();
         },
       });
-      const songLabel = el("div", "field", `Saved songs — already uploaded (${this.songs.length}${this.audioLibrary.persistent ? ", kept on this device" : ", session-only: no OPFS in this browser"})`);
+      const songLabel = el("div", "field", `Saved songs — already uploaded (${this.songs.length}${this.audioLibrary.persistent ? ", kept on this device" : `, ${this.words.noStorage}`})`);
       songLabel.append(songPicker);
       section.append(songLabel);
       if (this.selectedSongId) {
@@ -469,7 +520,7 @@ export class App {
         section.append(remove);
       }
     } else {
-      section.append(el("p", "meta", "No saved songs yet — upload one below and it will stay here, selectable, even after switching models or reloading."));
+      section.append(el("p", "meta", `No saved songs yet — upload one below and it will stay here, selectable, even after switching models or ${this.words.afterRestart}.`));
     }
 
     const uploadLabel = el("div", "field", "…or upload a new music file");
@@ -518,7 +569,7 @@ export class App {
           value: model.id,
           label: model.name,
           hint: `${modelSizeLabel(model)}${model.stems?.length ? ` · ${model.stems.join("/")}` : ""}${this.readyIds.has(model.id) ? " · downloaded" : ""}`,
-          group: "Works in this browser",
+          group: this.words.worksGroup,
         })),
         ...companionQuality.map((model) => ({
           value: model.id,
@@ -557,8 +608,8 @@ export class App {
         `first run downloads ${modelSizeLabel(chosen)} there. License: ${chosen.license}.`));
     } else if (chosen && !isRunnable(chosen.engine)) {
       section.append(el("p", "meta",
-        `${chosen.name} is catalogued (${modelSizeLabel(chosen)}) but its engine is not wired up in this PWA yet, so it cannot separate here today. ` +
-        `Your song stays selected above — pick a model under "Works in this browser" to separate now.`));
+        `${chosen.name} is catalogued (${modelSizeLabel(chosen)}) but ${this.words.notWired}, so it cannot separate here today. ` +
+        `Your song stays selected above — pick a model under "${this.words.worksGroup}" to separate now.`));
     }
 
     const separate = el("button", "primary", this.separating ? "Separating…" : "Separate into stems");
@@ -678,7 +729,7 @@ export class App {
           // the companion update/start commands, instead of falling back.
           this.endHeartbeat();
           this.status = `${model.name} needs the companion and could not run there: ${message} ` +
-            `Start/update it (phone: UPDATE=1 zsh ~/companion-termux.zsh), or pick a browser model to separate on this device.`;
+            `Start/update it (phone: UPDATE=1 zsh ~/companion-termux.zsh), or ${this.words.localModelHint} to separate on this device.`;
           this.addLog("separation", `companion quality failed ${model.name}: ${message}`);
           this.separating = false; this.render();
           return;
@@ -841,6 +892,16 @@ export class App {
         `${state.stem.name}${state.semitones ? `_${state.semitones}st` : ""}`);
       if (state.detached) row.classList.add("detached");
       row.append(el("label", "", "pitch"), pitch, pitchLabel, el("label", "", "gain"), gain, mute, detach, reset, exportStem);
+      // Per-stem waveform (unshifted PCM: pitch keeps envelope timing);
+      // tap seeks, playhead/region stay synced with the player.
+      row.append(createWaveform({
+        peaks: this.ensurePeaks(state.stem.pcm),
+        durationSec: state.stem.pcm.length / 2 / state.stem.sampleRate,
+        mode: "tap",
+        dimmed: state.muted || state.detached,
+        label: `${state.stem.name} waveform — tap to seek`,
+        onSeek: (sec) => void this.player.seek(sec),
+      }));
       wrap.append(row);
     }
     const controls = el("div", "row");
@@ -951,7 +1012,62 @@ export class App {
     };
     const total = el("span", "player-time", formatTime(this.player.durationSec));
     seekRow.append(time, seek, total);
+
+    // Waveform (original) + loop region: drag to select, tap to seek,
+    // double-tap clears; Set A/B for precision, toggle keeps region.
+    const wave = this.source ? createWaveform({
+      peaks: this.ensurePeaks(this.source.pcm, this.selectedSongId),
+      durationSec: this.player.durationSec,
+      mode: "select",
+      label: "Song waveform — drag to select a loop region, tap to seek",
+      onSeek: (sec) => void this.player.seek(sec),
+      onRegionChange: (region) => this.applyLoopRegion(region),
+    }) : null;
+    const loopRow = el("div", "row player-loop-row");
+    const setA = mk("loop-a", "Set A");
+    setA.title = "Loop region start = current position";
+    setA.onclick = () => {
+      this.loopDraft.a = this.player.positionSec();
+      if (this.loopDraft.b !== undefined && this.loopDraft.b > this.loopDraft.a) {
+        this.applyLoopRegion({ startSec: this.loopDraft.a, endSec: this.loopDraft.b });
+      } else {
+        this.status = `Loop start A = ${formatTime(this.loopDraft.a)} — now Set B at the end.`;
+        this.renderStatus(); this.syncPlayerUi();
+      }
+    };
+    const setB = mk("loop-b", "Set B");
+    setB.title = "Loop region end = current position";
+    setB.onclick = () => {
+      this.loopDraft.b = this.player.positionSec();
+      if (this.loopDraft.a !== undefined && this.loopDraft.b > this.loopDraft.a) {
+        this.applyLoopRegion({ startSec: this.loopDraft.a, endSec: this.loopDraft.b });
+      } else {
+        this.status = `Loop end B = ${formatTime(this.loopDraft.b)} — now Set A at the start.`;
+        this.renderStatus(); this.syncPlayerUi();
+      }
+    };
+    const regionToggle = mk("loop-region", "Loop region");
+    regionToggle.setAttribute("aria-pressed", String(this.player.loopRegionOn));
+    if (this.player.loopRegionOn) regionToggle.classList.add("active");
+    regionToggle.onclick = () => {
+      if (!this.player.loopRegion) {
+        this.status = "No loop region yet — drag on the waveform, or Set A then Set B.";
+        this.renderStatus();
+        return;
+      }
+      void this.player.setLoopRegionOn(!this.player.loopRegionOn)
+        .then(() => this.syncPlayerUi());
+      this.syncPlayerUi();
+    };
+    const clearRegion = mk("loop-clear", "Clear");
+    clearRegion.onclick = () => this.applyLoopRegion(null);
+    const regionLabel = el("span", "player-region-label", "");
+    regionLabel.dataset.player = "region-label";
+    loopRow.append(setA, setB, regionToggle, clearRegion, regionLabel);
+
     bar.append(title, controls, seekRow);
+    if (wave) bar.append(wave);
+    bar.append(loopRow);
     return bar;
   }
 
@@ -983,6 +1099,50 @@ export class App {
       if (seek) seek.value = String(this.player.positionSec());
       const time = q("time");
       if (time) time.textContent = formatTime(this.player.positionSec());
+    }
+    const regionToggle = q("loop-region");
+    if (regionToggle) {
+      regionToggle.classList.toggle("active", this.player.loopRegionOn);
+      regionToggle.setAttribute("aria-pressed", String(this.player.loopRegionOn));
+    }
+    const regionLabel = q("region-label");
+    if (regionLabel) {
+      const region = this.player.loopRegion;
+      regionLabel.textContent = region
+        ? `${formatTime(region.startSec)}–${formatTime(region.endSec)}${this.player.loopRegionOn ? "" : " (off)"}`
+        : this.loopDraft.a !== undefined || this.loopDraft.b !== undefined
+          ? `A ${this.loopDraft.a !== undefined ? formatTime(this.loopDraft.a) : "…"} · B ${this.loopDraft.b !== undefined ? formatTime(this.loopDraft.b) : "…"}`
+          : "drag waveform to loop a section";
+    }
+    this.syncWaveforms();
+    this.ensureWaveformRaf();
+  }
+
+  /** Playhead + region overlay on every waveform (player + stems). */
+  private syncWaveforms(): void {
+    const position = this.player.positionSec();
+    const region = this.player.loopRegionOn ? this.player.loopRegion : null;
+    for (const node of this.root.querySelectorAll<HTMLElement>("[data-waveform]")) {
+      updateWaveformPosition(node, position, this.player.durationSec);
+      updateWaveformRegion(node, region, this.player.durationSec);
+    }
+  }
+
+  /** Smooth playhead while playing (transform writes only). */
+  private ensureWaveformRaf(): void {
+    if (this.player.state === "playing") {
+      if (this.waveformRaf === null && typeof requestAnimationFrame !== "undefined") {
+        const step = () => {
+          this.waveformRaf = null;
+          if (this.player.state !== "playing") return;
+          this.syncWaveforms();
+          this.ensureWaveformRaf();
+        };
+        this.waveformRaf = requestAnimationFrame(step);
+      }
+    } else if (this.waveformRaf !== null && typeof cancelAnimationFrame !== "undefined") {
+      cancelAnimationFrame(this.waveformRaf);
+      this.waveformRaf = null;
     }
   }
 
@@ -1060,7 +1220,7 @@ export class App {
     const mem = (performance as any).memory;
     const heap = mem ? `${sizeLabel(mem.usedJSHeapSize)} / ${sizeLabel(mem.jsHeapSizeLimit)} JS heap` : "JS heap: n/a";
     box.append(el("p", "meta",
-      `Resources (browser proxies — no true CPU/GPU % in browsers): ${heap} · ` +
+      `${this.words.resources}: ${heap} · ` +
       `${navigator.hardwareConcurrency ?? "?"} CPU threads · heaviness: ${this.settings.heaviness}` +
       `${this.separating ? " · separating now" : ""}`));
     const disk = el("p", "meta", "Disk: checking…");
@@ -1082,7 +1242,7 @@ export class App {
     };
     const mime = (mimes[format] ?? []).find((m) => typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(m));
     if (!mime) {
-      this.status = `${format.toUpperCase()} encode not supported by this browser — exported WAV instead.`;
+      this.status = `${format.toUpperCase()} ${this.words.encodeUnsupported} — exported WAV instead.`;
       downloadBlob(encodeWav(pcm, sampleRate), `${name}.wav`);
       this.renderStatus(); return;
     }
@@ -1113,7 +1273,7 @@ export class App {
     const section = el("section", "card");
     section.append(el("h2", "", "Model library"));
     section.append(el("p", "meta",
-      `${this.catalog.length} models · downloads ${this.store.persistent ? "persist in OPFS" : "are session-only (no OPFS in this browser)"} · policy: ${this.settings.downloadPolicy}`));
+      `${this.catalog.length} models · downloads ${this.store.persistent ? this.words.downloadsPersist : `are ${this.words.noStorage}`} · policy: ${this.settings.downloadPolicy}`));
 
     const search = el("input");
     search.type = "search";
@@ -1275,20 +1435,18 @@ export class App {
       a.href = href; a.download = name;
       row.append(a);
     }
-    box.append(row, el("p", "meta",
-      "Android: run the script in Termux on the same phone. iPhone: iOS cannot run a background " +
-      "localhost companion — use the computer companion or upload files in Studio (everything else works)."));
+    box.append(row, el("p", "meta", this.nativeApp
+      ? "On this phone: run the script in Termux (same phone as this app), then the companion " +
+        "answers at http://localhost:8787 for YouTube and native separation."
+      : "Android: run the script in Termux on the same phone. iPhone: iOS cannot run a background " +
+        "localhost companion — use the computer companion or upload files in Studio (everything else works)."));
     return box;
   }
 
   private youtubeView(): HTMLElement {
     const section = el("section", "card");
     section.append(el("h2", "", "YouTube source (via companion)"));
-    section.append(el("p", "meta",
-      "Search YouTube or paste a URL. A browser cannot fetch YouTube audio directly, " +
-      "so a small local companion searches and lists the same audio sources Grayjay's YouTube plugin exposes — codec, bitrate, " +
-      "sample rate, size — and you choose. Start it with `npm run companion` (phone: `zsh companion/termux.zsh`). " +
-      "Uploads, models, separation and pitch need no companion."));
+    section.append(el("p", "meta", this.words.youtubeIntro));
 
     section.append(this.companionDownloads());
     const results = el("div");
@@ -1503,7 +1661,7 @@ export class App {
         box.append(el("p", "meta",
           `Performance mode "${modeName}" values (defaults from perf.json; edits override and persist). ` +
           "overlapFraction: segmented crossfade overlap · stepFraction: SCNet segment step (smaller = slower, better) · " +
-          "dutyCycleMs: yield between segments · threads: requested WASM threads (browser may cap at 1)."));
+          `"dutyCycleMs: yield between segments · threads: requested WASM threads (${this.words.threadsCap})."`));
         const fieldLabels: Record<keyof PerfModeConfig, string> = {
           overlapFraction: "overlapFraction (0–1)", stepFraction: "stepFraction (0.05–1)",
           dutyCycleMs: "dutyCycleMs (0–1000)", threads: "threads (1–16)",
@@ -1541,7 +1699,7 @@ export class App {
         box.append(resetPerf);
         const mode = createPicker({ ariaLabel: "Compute mode", value: this.settings.computeMode, placeholder: "Compute mode",
           options: [
-            { value: "local", label: "This device (browser)", hint: "separation runs locally, no server needed" },
+            { value: "local", label: this.words.deviceLabel, hint: "separation runs locally, no server needed" },
             { value: "companion", label: "Native companion server (faster)", hint: "SCNet runs natively in the companion (Android Termux onnxruntime counts); other native models need audio-separator. Falls back to this device if the companion cannot separate" },
           ],
           onChange: async (v) => {
@@ -1567,8 +1725,7 @@ export class App {
           : this.companionProbe.reachable
             ? `Companion: connected (v${this.companionProbe.version ?? "?"}) at ${this.settings.companionUrl}` +
               `${this.settings.computeModeExplicit ? "" : " — auto-detected; pick a mode above to make it explicit"}`
-            : `Companion: not reachable at ${this.settings.companionUrl} — start it ` +
-              `(phone: UPDATE=1 zsh ~/companion-termux.zsh; computer: npm run companion), then reopen the app.`));
+            : `Companion: not reachable at ${this.settings.companionUrl} — ${this.words.companionStartHint}.`));
         box.append(this.resourceMonitor());
       }},
       { title: "Downloads & companion", keywords: "download policy companion youtube url models", build: (box) => {

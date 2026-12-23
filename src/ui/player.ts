@@ -10,6 +10,9 @@
 // only renders `state`/`positionSec()` and forwards taps.
 
 export type PlayerState = "stopped" | "playing" | "paused";
+
+/** Loop region (roadmap #4): playback wraps endSec -> startSec. */
+export interface LoopRegion { startSec: number; endSec: number; }
 export type PreviewMode = "original" | "stems";
 
 /** One playable layer: interleaved stereo PCM + gain. */
@@ -24,7 +27,7 @@ export interface BufferSourceLike {
   buffer: unknown;
   onended: (() => void) | null;
   connect(node: unknown): unknown;
-  start(when?: number, offset?: number): void;
+  start(when?: number, offset?: number, duration?: number): void;
   stop(): void;
 }
 export interface GainLike {
@@ -51,6 +54,8 @@ export interface PlayerDeps {
   onChange?: () => void;
   /** Fired ~4x/s while playing so the UI can move the seek slider. */
   onTick?: () => void;
+  /** Fired when a seek outside the loop region clears it (UI status). */
+  onLoopRegionCleared?: () => void;
 }
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -59,6 +64,9 @@ export class PlayerEngine {
   state: PlayerState = "stopped";
   mode: PreviewMode = "original";
   loop = false;
+  /** Active loop region (null = none). Region loop beats whole-song. */
+  loopRegion: LoopRegion | null = null;
+  loopRegionOn = false;
   title = "";
   durationSec = 0;
 
@@ -84,6 +92,8 @@ export class PlayerEngine {
     this.mode = "original";
     this.title = title;
     this.durationSec = Math.max(0, durationSec);
+    this.loopRegion = null;
+    this.loopRegionOn = false;
     this.offsetSec = 0;
     this.stopTick();
     this.deps.onChange?.();
@@ -101,6 +111,11 @@ export class PlayerEngine {
   async play(): Promise<void> {
     if (!this.durationSec || this.state === "playing") return;
     if (this.offsetSec >= this.durationSec) this.offsetSec = 0;
+    // Play from outside an active region starts at the region start.
+    const region = this.activeRegion();
+    if (region && (this.offsetSec < region.startSec || this.offsetSec >= region.endSec)) {
+      this.offsetSec = region.startSec;
+    }
     await this.startAt(this.offsetSec);
   }
 
@@ -128,6 +143,14 @@ export class PlayerEngine {
 
   async seek(sec: number): Promise<void> {
     const target = clamp(sec, 0, this.durationSec);
+    // Seek outside the region clears it (seek inside keeps it). The UI
+    // is told so the clear is never silent state.
+    const region = this.activeRegion();
+    if (region && (target < region.startSec || target >= region.endSec)) {
+      this.loopRegion = null;
+      this.loopRegionOn = false;
+      this.deps.onLoopRegionCleared?.();
+    }
     if (this.state === "playing") await this.startAt(target);
     else {
       this.offsetSec = target;
@@ -153,6 +176,47 @@ export class PlayerEngine {
     this.deps.onChange?.();
   }
 
+  private activeRegion(): LoopRegion | null {
+    return this.loopRegionOn ? this.loopRegion : null;
+  }
+
+  /**
+   * Set/clear the loop region. Setting turns it on; playback outside
+   * the region jumps to its start, inside it restarts so the new end
+   * cap applies immediately.
+   */
+  async setLoopRegion(region: LoopRegion | null): Promise<void> {
+    if (!region || region.endSec - region.startSec < 0.1) {
+      this.loopRegion = null;
+      this.loopRegionOn = false;
+      if (this.state === "playing") await this.startAt(this.positionSec());
+      else this.deps.onChange?.();
+      return;
+    }
+    this.loopRegion = {
+      startSec: clamp(region.startSec, 0, this.durationSec),
+      endSec: clamp(region.endSec, 0, this.durationSec),
+    };
+    this.loopRegionOn = true;
+    const pos = this.positionSec();
+    const target = pos >= this.loopRegion.startSec && pos < this.loopRegion.endSec
+      ? pos : this.loopRegion.startSec;
+    if (this.state === "playing") await this.startAt(target);
+    else { this.offsetSec = target; this.deps.onChange?.(); }
+  }
+
+  /** Toggle region looping without losing the region. */
+  async setLoopRegionOn(on: boolean): Promise<void> {
+    this.loopRegionOn = on && !!this.loopRegion;
+    if (this.state === "playing") {
+      const region = this.activeRegion();
+      const pos = this.positionSec();
+      const target = region && (pos < region.startSec || pos >= region.endSec)
+        ? region.startSec : pos;
+      await this.startAt(target);
+    } else this.deps.onChange?.();
+  }
+
   /** Live-apply mixer edits: restart current mode at the same position. */
   async refresh(): Promise<void> {
     if (this.state === "playing") await this.startAt(this.positionSec());
@@ -176,14 +240,24 @@ export class PlayerEngine {
       gainNode.gain.value = track.gain;
       node.connect(gainNode);
       gainNode.connect(this.ctx.destination);
-      node.start(startAt, clamp(offsetSec, 0, frames / track.sampleRate));
+      // Region loop: cap every source at the region end so onended
+      // fires sample-accurately there and restarts at the start.
+      const region = this.activeRegion();
+      const offset = clamp(offsetSec, 0, frames / track.sampleRate);
+      if (region && offset < region.endSec) {
+        node.start(startAt, offset, region.endSec - offset);
+      } else {
+        node.start(startAt, offset);
+      }
       this.sources.push(node);
       if (frames > longestFrames) { longestFrames = frames; longest = node; }
     }
     if (longest) {
       longest.onended = () => {
         if (generation !== this.generation || this.state !== "playing") return;
-        if (this.loop) void this.startAt(0);
+        const region = this.activeRegion();
+        if (region) void this.startAt(region.startSec);
+        else if (this.loop) void this.startAt(0);
         else this.stop();
       };
     }
