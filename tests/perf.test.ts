@@ -3,6 +3,7 @@ import { deinterleave, istft, stft } from "../src/audio/stft";
 import { pitchShiftStereo } from "../src/audio/pitch";
 import { encodeWav } from "../src/audio/audio";
 import { parseModelCsv, searchModels } from "../src/catalog/csv";
+import { packScnetSegment, unpackScnetSegment, SCNET_BINS, SCNET_FRAMES, SCNET_SEGMENT_SAMPLES } from "../src/engines/scnet";
 
 /**
  * Performance / timing tests. These measure the DSP work this repo owns
@@ -58,6 +59,17 @@ describe("performance budgets", () => {
     });
     record("MDX segment DSP (5.9s audio)", ms, `RTF ${(ms / 1000 / ((256 * 1024) / 44100)).toFixed(3)}`);
     expect(ms).toBeLessThan(5000);
+  });
+
+  it("SCNet segment DSP (pack STFT + unpack iSTFT x4 stems, 11 s segment, no model)", () => {
+    const segment = noiseStereo(SCNET_SEGMENT_SAMPLES / 44100);
+    const out = new Float32Array(16 * SCNET_BINS * SCNET_FRAMES);
+    const ms = timeMs(() => {
+      packScnetSegment(segment);
+      unpackScnetSegment(out);
+    });
+    record("SCNet segment DSP (11s audio)", ms, `RTF ${(ms / 1000 / 11).toFixed(3)}`);
+    expect(ms).toBeLessThan(8000);
   });
 
   it("pitch shift +7 st on 10 s stereo", () => {

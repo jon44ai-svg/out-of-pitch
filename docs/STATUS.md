@@ -1,11 +1,11 @@
-# out-of-pitch feature status — updated 2026-12-23 17:09 IST (v0.6.3 shipped)
+# out-of-pitch feature status — updated 2026-12-23 17:52 IST (v0.7.0 shipped)
 
 | # | Feature | Status | % |
 |---|---|---|---|
 | 1 | Search autocomplete | companion /youtube/suggest + debounced UI; needs companion update on phone | 90 |
 | 2 | Audio library separate page | Songs tab, separate from Models tab, search/select/delete | 100 |
 | 3 | Reset sliders | per-stem Reset + Reset all | 100 |
-| 4 | More models | +8 catalogued (SCNet int8 MIT top pick, MDX variants, KARA_2...); engines for new ones next wave | 55 |
+| 4 | More models | +8 catalogued; SCNet + SCNet-large engines wired v0.7.0 (Option A), MDX variants/KARA_2 next | 70 |
 | 5 | Why step-4 slow | diagnosed: main-thread DSP, MDX Bluestein, 1-thread WASM — perf-3x-plan.md | 100 |
 | 6 | Mute/unmute + detach/attach | in mixer; detached excluded from play/mix | 100 |
 | 7 | Customization export/import settings | Settings > Export | 100 |
@@ -21,8 +21,8 @@
 | 17 | Medium articles | medium-lessons.md (9 sources) | 100 |
 | 18 | Sorted research files + zip | README index + GLOSSARY + zip attached in chat | 100 |
 
-Tests: 71 passing (unit/integration/e2e/perf/regression/features).
-Next wave (by 16:30 if time): worker separation, SCNet/MDX-variant engines, coi-serviceworker.
+Tests: 91 passing (unit/integration/e2e/perf/regression/features).
+Next wave: worker separation, MDX-variant engines, coi-serviceworker. SCNet phone test pending (eco, 162 s song).
 | 19 | Companion downloads Android/iPhone/computer | YouTube tab download box | 100 |
 | 20 | Native Android (Capacitor, not RN) | android/ project + CI APK workflow | 80 |
 | 21 | Local vs native companion compute choice | Settings picker + /capabilities + /separate | 90 |

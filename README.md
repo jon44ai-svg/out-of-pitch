@@ -39,7 +39,9 @@ YouTube source, which goes through a small local companion (see below).
 Runnable in-browser now (ONNX Runtime Web, WebGPU→WASM, engines ported from
 Jon's Grayjay fork): **Spleeter 2-stem fp16** (37.5 MiB, MIT),
 **Spleeter 4-stem fp16** (vocals/drums/bass/other, ~75 MiB, MIT weights /
-Apache-2.0 ONNX export) and **UVR MDX-Net Voc_FT** (63.7 MiB). The Studio
+Apache-2.0 ONNX export), **UVR MDX-Net Voc_FT** (63.7 MiB) and
+**SCNet / SCNet-large 4-stem int8** (12.3 / 43.0 MiB, MIT weights,
+drums/bass/other/vocals; eco heaviness recommended on phone). The Studio
 model picker groups these under "Works in this browser"; catalogued-only
 models sit below, disabled, with size + reason. All controls are in-app
 (custom pickers/dialogs/sliders — no Android-default widgets; only the OS
@@ -98,7 +100,7 @@ CI (`.github/workflows/ci.yml`) runs typecheck + tests + build on push/PR;
 src/catalog/    CSV parsing, merge, search
 src/storage/    OPFS model store, settings, active-model-per-task
 src/audio/      decode/resample, WAV encode, STFT/FFT, phase-vocoder pitch
-src/engines/    separation engine contract + Spleeter/MDX (ONNX Runtime Web)
+src/engines/    separation engine contract + Spleeter/MDX/SCNet (ONNX Runtime Web)
 src/youtube/    companion client (search + formats) + format ranking
 src/ui/         Studio / Library / YouTube / Settings views
 companion/      localhost YouTube source server
