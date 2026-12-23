@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { deinterleave, istft, stft } from "../src/audio/stft";
 import { pitchShiftStereo } from "../src/audio/pitch";
+import { encodeWav } from "../src/audio/audio";
 import { parseModelCsv, searchModels } from "../src/catalog/csv";
 
 /**
@@ -78,6 +79,23 @@ describe("performance budgets", () => {
     record("CSV parse+search (1000 models)", ms, `${count} hits`);
     expect(count).toBeGreaterThan(0);
     expect(ms).toBeLessThan(2000);
+  });
+
+  it("WAV encode 60 s stereo (export path)", async () => {
+    const pcm = noiseStereo(60);
+    const t0 = performance.now();
+    const blob = encodeWav(pcm, 44100);
+    const ms = performance.now() - t0;
+    record("WAV encode (60s stereo)", ms, `${(blob.size / 1048576).toFixed(1)} MiB`);
+    expect(blob.size).toBe(44 + pcm.length * 2);
+    expect(ms).toBeLessThan(5000);
+  });
+
+  it("pitch shift -12..+12 sweep stays bounded (mixer worst case)", () => {
+    const pcm = noiseStereo(5);
+    const ms = timeMs(() => { for (const st of [-12, -7, 0, 7, 12]) pitchShiftStereo(pcm, st); });
+    record("Pitch sweep x5 (5s stereo)", ms, `RTF ${(ms / 25000).toFixed(3)}`);
+    expect(ms).toBeLessThan(20000);
   });
 
   it("prints the timing table", () => {

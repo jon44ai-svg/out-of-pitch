@@ -1,6 +1,6 @@
 {
   "name": "out-of-pitch",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "private": true,
   "type": "module",
   "description": "PWA for audio model management, stem separation and per-stem pitch shifting",
@@ -12,7 +12,9 @@
     "test": "vitest run",
     "companion": "node companion/server.mjs",
     "test:coverage": "vitest run --coverage",
-    "bench": "vitest run tests/perf.test.ts --reporter=verbose"
+    "bench": "vitest run tests/perf.test.ts --reporter=verbose",
+    "test:e2e": "vitest run tests/e2e.test.ts",
+    "test:regression": "vitest run tests/regression.test.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

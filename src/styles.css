@@ -10,6 +10,7 @@
   --border: #3a2f5c;
 }
 * { box-sizing: border-box; }
+html, body { overflow-x: clip; max-width: 100%; }
 body {
   margin: 0;
   background: var(--bg);
@@ -17,7 +18,8 @@ body {
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   line-height: 1.45;
 }
-#app { max-width: 960px; margin: 0 auto; padding: 16px; }
+#app { max-width: 960px; width: 100%; margin: 0 auto; padding: 16px; }
+img, input, textarea, select, table { max-width: 100%; }
 .app-header { display: flex; flex-wrap: wrap; align-items: center; column-gap: 12px; }
 .app-header h1 { margin: 8px 0 0; font-size: 1.9rem; letter-spacing: -0.02em; flex: 1 1 auto; }
 .install-btn { margin-top: 8px; padding: 8px 14px; min-height: 40px; border-radius: 999px; font-size: 0.95rem; white-space: nowrap; }
@@ -49,7 +51,7 @@ button.primary { background: var(--accent); color: #1a1230; font-weight: 700; bo
 button:disabled { opacity: 0.45; cursor: not-allowed; }
 a { color: var(--accent); align-self: center; }
 .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 12px 0; }
-.row input[type="search"], .row input[type="url"] { flex: 1; min-width: 220px; }
+.row input[type="search"], .row input[type="url"] { flex: 1 1 160px; min-width: 0; }
 .meta { color: var(--muted); font-size: 0.92rem; }
 .model-list { display: grid; gap: 12px; margin: 12px 0; }
 .model-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
@@ -107,7 +109,7 @@ input:focus, textarea:focus, button:focus-visible { outline: 2px solid var(--acc
 .picker-option.disabled { opacity: 0.55; cursor: not-allowed; }
 .picker-option-label { display: block; font-weight: 600; }
 .picker-option-hint { display: block; color: var(--muted); font-size: 0.88rem; margin-top: 2px; }
-.row .picker { flex: 1; min-width: 180px; }
+.row .picker { flex: 1 1 160px; min-width: 0; }
 .modal-backdrop {
   position: fixed; inset: 0; z-index: 50; display: flex;
   align-items: center; justify-content: center; padding: 20px;

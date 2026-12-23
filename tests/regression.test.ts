@@ -1,0 +1,50 @@
+import { readFileSync, existsSync, statSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+
+/** Static regression guards for bugs jsdom cannot render (layout/manifest). */
+const read = (p: string) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
+
+describe("bug #2 regression: PWA installability (Firefox/Chrome)", () => {
+  it("manifest declares PNG icons >=192 and 512, standalone, name", () => {
+    const m = JSON.parse(read("public/manifest.webmanifest"));
+    expect(m.name || m.short_name).toBeTruthy();
+    expect(m.display).not.toBe("browser");
+    const pngs = m.icons.filter((i: any) => i.type === "image/png");
+    expect(pngs.some((i: any) => i.sizes.includes("192"))).toBe(true);
+    expect(pngs.some((i: any) => i.sizes.includes("512"))).toBe(true);
+    for (const icon of pngs) {
+      expect(existsSync(new URL(`../public/${icon.src}`, import.meta.url))).toBe(true);
+      expect(statSync(new URL(`../public/${icon.src}`, import.meta.url)).size).toBeGreaterThan(500);
+    }
+  });
+});
+
+describe("bug #3/#6 regression: no Android-default UI, no horizontal overflow", () => {
+  const css = read("src/styles.css");
+  it("native file input is hidden behind the custom upload button", () => {
+    expect(css).toMatch(/\.hidden-file\s*\{\s*display:\s*none/);
+  });
+  it("page cannot pan sideways into empty space", () => {
+    expect(css).toMatch(/overflow-x:\s*clip/);
+    expect(css).not.toMatch(/min-width:\s*2[0-9][0-9]px/);
+  });
+  it("formats table is wrapped + compact on phones", () => {
+    expect(css).toMatch(/\.formats-wrap\s*\{\s*overflow-x:\s*auto/);
+  });
+  it("app renders no native <select> (custom pickers only)", () => {
+    expect(read("src/ui/app.ts")).not.toMatch(/el\("select"/);
+  });
+});
+
+describe("download-speed regression: chunked yt-dlp, not throttled proxy", () => {
+  it("companion streams via yt-dlp --http-chunk-size", () => {
+    const server = read("companion/server.mjs");
+    expect(server).toContain("--http-chunk-size");
+    expect(server).toContain("streamYtDlpDownload");
+  });
+  it("client requests video+format, not the raw googlevideo URL", () => {
+    const client = read("src/youtube/companion.ts");
+    expect(client).toContain("/youtube/download?video=");
+    expect(client).not.toContain("/youtube/download?url=");
+  });
+});
