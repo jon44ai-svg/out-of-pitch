@@ -4,7 +4,7 @@
    network-first — stale-while-revalidate served the previous release's UI
    for a whole session after an update, so fixed bugs still looked broken.
    Hashed JS/CSS assets and the pinned ORT CDN stay cache-first. */
-const CACHE = "out-of-pitch-v10";
+const CACHE = "out-of-pitch-v11";
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE).then((cache) => cache.addAll(["./", "./index.html", "./manifest.webmanifest", "./icon.svg", "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png", "./apple-touch-icon.png", "./models.csv", "./perf.json"])),

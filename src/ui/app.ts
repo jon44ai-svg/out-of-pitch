@@ -37,6 +37,7 @@ import {
 import { computePeaks, loadCachedPeaks, saveCachedPeaks } from "../audio/peaks";
 import { createWaveform, updateWaveformPosition, updateWaveformRegion } from "./waveform";
 import { isNativeApp, platformWords } from "./platform";
+import { ProjectStore, type ProjectMeta } from "../storage/projects";
 
 type View = "studio" | "songs" | "library" | "youtube" | "settings";
 
@@ -89,6 +90,16 @@ export class App {
   private selectedSongId: string | null = loadSelectedSongId();
   private source: SourceAudio | null = null;
   private stems: StemState[] = [];
+  // Project save/load (roadmap #5): stems + mixer persist in OPFS so
+  // reopening the app does not lose a separation. currentProjectId is
+  // set after save/load so saving again updates the same project.
+  private projectStore = new ProjectStore();
+  private projects: ProjectMeta[] = [];
+  private currentProjectId: string | null = null;
+  private projectNameDraft: string | null = null;
+  private savingProject = false;
+  /** Model that produced the current stems (for project metadata). */
+  private stemsModel: { id: string; name: string } | null = null;
   // Real player (seek/pause/preview + Media Session for the phone's
   // music player). Engine owns the clock; this class renders its state.
   private player = new PlayerEngine({
@@ -242,6 +253,7 @@ export class App {
     this.perfConfig = await loadPerfConfig(this.settings.perfOverrides);
     await this.loadCatalog();
     this.songs = this.audioLibrary.list();
+    this.projects = this.projectStore.list();
     // Restore the previously selected song so reloads / model switches
     // never lose it (bug #1: song was memory-only and unselectable).
     const saved = this.songs.find((s) => s.id === this.selectedSongId);
@@ -462,7 +474,7 @@ export class App {
     const status = el("div", "status", this.status);
     status.setAttribute("role", "status");
     this.root.append(header, nav, status);
-    if (this.source) this.root.append(this.playerBar());
+    if (this.source || this.stems.length) this.root.append(this.playerBar());
     this.root.append(main);
   }
 
@@ -715,6 +727,9 @@ export class App {
           stems.push({ name: sb.name, pcm: decoded.pcm, sampleRate: decoded.sampleRate });
         }
         this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, muted: false, detached: false, rendered: null }));
+        this.stemsModel = { id: model.id, name: model.name };
+        this.currentProjectId = null;
+        this.projectNameDraft = null;
         if (this.player.state !== "playing") void this.player.setMode("stems");
         this.status = `Stems ready from companion: ${stems.map((x) => x.name).join(", ")}.`;
         this.addLog("separation", `companion done ${model.name}`);
@@ -828,6 +843,9 @@ export class App {
       this.addLog("separation", `done ${model.name} in ${((performance.now() - this.engineStartedAt) / 1000).toFixed(1)}s engine, ${((performance.now() - this.separationStartedAt) / 1000).toFixed(1)}s total`);
       await clearCheckpoint(); this.checkpoint = null;
       this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, muted: false, detached: false, rendered: null }));
+        this.stemsModel = { id: model.id, name: model.name };
+        this.currentProjectId = null;
+        this.projectNameDraft = null;
       if (this.player.state !== "playing") void this.player.setMode("stems");
       this.status = `Stems ready: ${stems.map((s) => s.name).join(", ")}. Pitch each one below.`;
     } catch (err) {
@@ -944,7 +962,144 @@ export class App {
     }});
     controls.append(resetAll, exportMix, presetOut, presetIn);
     wrap.append(controls);
+    wrap.append(this.projectSaveRow());
     return wrap;
+  }
+
+  /**
+   * Save project (roadmap #5): stems + mixer settings to OPFS so they
+   * survive reopening. Saving again updates the same project. Size is
+   * shown before saving; no OPFS = disabled with the reason, never a
+   * pretend save.
+   */
+  private projectSaveRow(): HTMLElement {
+    const box = el("div", "project-save");
+    const current = this.projects.find((x) => x.id === this.currentProjectId);
+    const stemBytes = this.stems.reduce((sum, st) => sum + st.stem.pcm.length * 2 + 44, 0);
+    box.append(el("h4", "", current ? `Project: ${current.name}` : "Save as project"));
+    const row = el("div", "row");
+    const name = el("input");
+    name.type = "text";
+    name.placeholder = "Project name";
+    name.setAttribute("aria-label", "Project name");
+    name.value = this.projectNameDraft ?? current?.name ?? this.source?.title ?? "";
+    name.disabled = !this.projectStore.persistent || this.savingProject;
+    name.oninput = () => { this.projectNameDraft = name.value; };
+    const save = el("button", "primary",
+      this.savingProject ? "Saving…" : current ? "Update project" : "Save project");
+    save.disabled = !this.projectStore.persistent || this.savingProject || this.separating;
+    save.onclick = () => void this.saveProject(name.value);
+    row.append(name, save);
+    box.append(row);
+    box.append(el("p", "meta", this.projectStore.persistent
+      ? `Keeps these stems + mixer settings on this device (${sizeLabel(stemBytes)}), ` +
+        `restorable after ${this.words.afterRestart} from the Songs tab.` +
+        (current ? ` Last saved ${new Date(current.updatedAt).toLocaleString()}.` : "")
+      : `Project saving is unavailable here (${this.words.noStorage}) — stems last this session only.`));
+    return box;
+  }
+
+  private async saveProject(name: string): Promise<void> {
+    if (!this.stems.length || this.savingProject) return;
+    const existing = this.projects.find((x) => x.id === this.currentProjectId);
+    const model = this.stemsModel ?? this.activeModel("separation");
+    const sampleRate = this.stems[0].stem.sampleRate;
+    this.savingProject = true;
+    this.status = `Saving project "${name.trim() || this.source?.title || existing?.name || "Untitled"}"…`;
+    this.render();
+    try {
+      const meta = await this.projectStore.save({
+        id: this.currentProjectId ?? undefined,
+        name,
+        songId: this.source ? this.selectedSongId : existing?.songId ?? null,
+        songTitle: this.source?.title ?? existing?.songTitle ?? "Untitled",
+        modelId: model?.id ?? existing?.modelId ?? "unknown",
+        modelName: model?.name ?? existing?.modelName ?? "Unknown model",
+        sampleRate,
+        durationSec: this.source?.durationSec ??
+          this.stems[0].stem.pcm.length / 2 / sampleRate,
+        stems: this.stems.map((st) => ({
+          name: st.stem.name, pcm: st.stem.pcm, semitones: st.semitones,
+          gain: st.gain, muted: st.muted, detached: st.detached,
+        })),
+        loopRegion: this.player.loopRegion
+          ? { ...this.player.loopRegion, on: this.player.loopRegionOn } : null,
+        appVersion: APP_VERSION,
+      });
+      this.currentProjectId = meta.id;
+      this.projectNameDraft = null;
+      this.projects = this.projectStore.list();
+      this.status = `Project "${meta.name}" saved (${sizeLabel(meta.sizeBytes)}, ` +
+        `${meta.stems.length} stems). Reopen it any time from the Songs tab.`;
+      this.addLog("app", `project saved ${meta.id} ${meta.sizeBytes}B`);
+    } catch (err) {
+      // Quota etc. must be loud: the stems are NOT saved.
+      this.status = `Project NOT saved: ${err instanceof Error ? err.message : String(err)} ` +
+        `Free up device storage and tap Save project again — stems are still here this session.`;
+      this.addLog("errors", `project save failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.savingProject = false;
+      this.render();
+    }
+  }
+
+  /** Load a saved project: stems + mixer always; original if still in the library. */
+  private async loadProject(meta: ProjectMeta): Promise<void> {
+    this.status = `Loading project "${meta.name}"…`;
+    this.renderStatus();
+    try {
+      const { stems } = await this.projectStore.load(meta.id);
+      this.stems = stems;
+      this.stemsModel = { id: meta.modelId, name: meta.modelName };
+      this.currentProjectId = meta.id;
+      this.projectNameDraft = null;
+      if (this.catalog.some((m) => m.id === meta.modelId)) {
+        setActiveModel("separation", meta.modelId);
+      }
+      const song = meta.songId ? this.songs.find((x) => x.id === meta.songId) : undefined;
+      let originalNote = "";
+      if (song && await this.loadSong(song, { keepStems: true, quiet: true })) {
+        // loadSong reset the player; stems mode + loop region restored below.
+      } else {
+        this.source = null;
+        this.selectedSongId = null;
+        saveSelectedSongId(null);
+        this.player.load(meta.songTitle, meta.durationSec);
+        originalNote = " Original song is not in Saved songs, so only the stems loaded — " +
+          "re-upload it to preview the original or re-separate.";
+      }
+      await this.player.setMode("stems");
+      if (meta.loopRegion) {
+        this.loopDraft = { a: meta.loopRegion.startSec, b: meta.loopRegion.endSec };
+        await this.player.setLoopRegion(meta.loopRegion);
+        if (!meta.loopRegion.on) await this.player.setLoopRegionOn(false);
+      } else {
+        this.loopDraft = {};
+      }
+      this.view = "studio";
+      this.status = `Project "${meta.name}" loaded: ${meta.stems.length} stems from ${meta.modelName}, ` +
+        `mixer settings restored.${originalNote}`;
+      this.addLog("app", `project loaded ${meta.id}`);
+    } catch (err) {
+      this.status = `Could not load project "${meta.name}": ${err instanceof Error ? err.message : String(err)}`;
+      this.addLog("errors", `project load failed ${meta.id}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    this.render();
+  }
+
+  private async deleteProject(meta: ProjectMeta): Promise<void> {
+    const ok = await confirmDialog(
+      `Delete project "${meta.name}"?`,
+      `Its ${meta.stems.length} saved stems (${sizeLabel(meta.sizeBytes)}) are removed from this device. ` +
+      `The song itself stays in Saved songs. This cannot be undone.`,
+      "Delete project");
+    if (!ok) return;
+    await this.projectStore.delete(meta.id);
+    this.projects = this.projectStore.list();
+    if (this.currentProjectId === meta.id) this.currentProjectId = null;
+    this.status = `Project "${meta.name}" deleted.`;
+    this.addLog("app", `project deleted ${meta.id}`);
+    this.render();
   }
 
   private renderStem(state: StemState): Float32Array {
@@ -980,6 +1135,8 @@ export class App {
     if (this.player.loop) loop.classList.add("active");
     loop.onclick = () => this.player.setLoop(!this.player.loop);
     const original = mk("original", "Original");
+    original.disabled = !this.source;
+    original.title = this.source ? "Preview the untouched song" : "Original song unavailable (stems-only project)";
     if (this.player.mode === "original") original.classList.add("active");
     original.onclick = () => void this.player.setMode("original");
     const stemsBtn = mk("stems", "Stems");
@@ -1182,7 +1339,42 @@ export class App {
     };
     search.oninput = draw; draw();
     section.append(search, list);
+    section.append(this.projectsSection());
     return section;
+  }
+
+  /** Saved projects (roadmap #5): stems + mixer, restorable after reopening. */
+  private projectsSection(): HTMLElement {
+    const box = el("div", "projects");
+    box.append(el("h3", "", "Projects — saved stems + mixer"));
+    if (!this.projects.length) {
+      box.append(el("p", "meta", this.projectStore.persistent
+        ? "No projects yet. Separate a song in Studio, then Save project under the mixer — " +
+          "stems and mixer settings will be restorable here."
+        : `Project saving is unavailable here (${this.words.noStorage}).`));
+      return box;
+    }
+    const list = el("div", "model-list");
+    for (const project of this.projects) {
+      const card = el("div", "model-card");
+      card.append(el("h4", "", project.name),
+        el("p", "meta",
+          `${new Date(project.updatedAt).toLocaleString()} · ${project.modelName} · ` +
+          `${project.stems.length} stems (${project.stems.map((x) => x.name).join("/")}) · ` +
+          `${sizeLabel(project.sizeBytes)}${project.id === this.currentProjectId ? " · OPEN" : ""}`));
+      const row = el("div", "row");
+      const load = el("button", "primary", "Load project");
+      load.disabled = this.separating;
+      load.onclick = () => void this.loadProject(project);
+      const del = el("button", "", "Delete");
+      del.disabled = this.separating;
+      del.onclick = () => void this.deleteProject(project);
+      row.append(load, del);
+      card.append(row);
+      list.append(card);
+    }
+    box.append(list);
+    return box;
   }
 
   // ---------- Visual DJ + resource monitor ----------

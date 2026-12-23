@@ -253,3 +253,9 @@ input, textarea { -webkit-user-select: text; user-select: text; }
   background: var(--accent); color: #1a1230; font-weight: 700; border-color: transparent;
 }
 .player-region-label { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 0.9rem; }
+
+/* Project save/load (roadmap #5). */
+.project-save { margin-top: 16px; border-top: 1px solid var(--border); padding-top: 12px; }
+.project-save h4 { margin: 0 0 4px; }
+.row input[type="text"] { flex: 1 1 160px; min-width: 0; }
+.projects { margin-top: 20px; border-top: 1px solid var(--border); padding-top: 12px; }

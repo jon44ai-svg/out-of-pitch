@@ -1,4 +1,4 @@
-# out-of-pitch feature status — updated 2026-12-24 IST (v0.7.17 waveform + loop region + native-app wording; v0.7.16 HTDemucs companion; v0.7.15 worker separation)
+# out-of-pitch feature status — updated 2026-12-24 IST (v0.7.18 project save/load; v0.7.17 waveform + loop region + native-app wording; v0.7.16 HTDemucs companion; v0.7.15 worker separation)
 
 | # | Feature | Status | % |
 |---|---|---|---|
@@ -21,8 +21,8 @@
 | 17 | Medium articles | medium-lessons.md (9 sources) | 100 |
 | 18 | Sorted research files + zip | README index + GLOSSARY + zip attached in chat | 100 |
 
-Tests: 164 passing (unit/integration/e2e/perf/regression/features/worker/player/companion-quality/waveform).
-Next wave: roadmap #2 native ORT APK, #3b Mel-Band Kim (needs companion job API), #5 project save/load, coi-serviceworker. Phone tests pending: waveform drag/loop + native wording in APK, HTDemucs companion run (demucs import + timing/RAM), worker separation responsiveness/cancel/resume, player Media Session, SCNet eco.
+Tests: 175 passing (unit/integration/e2e/perf/regression/features/worker/player/companion-quality/waveform/projects).
+Next wave: roadmap #2 native ORT APK, #3b Mel-Band Kim (needs companion job API), #6 companion auto-discovery/embedded, coi-serviceworker. Phone tests pending: project save/load round-trip after app restart, waveform drag/loop + native wording in APK, HTDemucs companion run (demucs import + timing/RAM), worker separation responsiveness/cancel/resume, player Media Session, SCNet eco.
 | 19 | Companion downloads Android/iPhone/computer | YouTube tab download box | 100 |
 | 20 | Native Android (Capacitor, not RN) | android/ project + CI APK workflow | 80 |
 | 21 | Local vs native companion compute choice | Settings picker + /capabilities + /separate; SCNet native in Termux companion via onnxruntime (bug #7, v0.7.1), browser fallback | 95 |
@@ -33,3 +33,4 @@ Next wave: roadmap #2 native ORT APK, #3b Mel-Band Kim (needs companion job API)
 | 26 | Companion auto-detect (APK) | start-up /health probe (1.5 s, non-blocking, logged): reachable + no explicit compute-mode choice -> auto-switch to companion with status; explicit local never overridden; Settings shows connected/version or start hint; Android networkSecurityConfig permits cleartext to localhost/127.0.0.1 only | 85 |
 | 27 | Stable APK signing | one keystore signs debug+release from v0.7.16 (cert SHA-256 F4:F0:76:B8:...:EE:0F); PAT cannot write Actions secrets (403) so keystore+password are in the public repo -- personal sideload only, rotate later (android/signing/README.md); Jon uninstalls old APK once, then in-place updates | 85 |
 | 26 | Waveform + loop region | roadmap #4: canvas peaks (2000 buckets, chunked compute, OPFS cache for original, in-memory stems), player-bar waveform drag-select/edge-adjust/tap-seek/double-tap-clear + Set A/B/Loop region/Clear, per-stem tap-seek waveforms with synced playhead/region, source-duration region wrap in PlayerEngine; native-app wording in APK (Capacitor detection) vs browser wording in PWA | 90 |
+| 28 | Project save/load | roadmap #5: Save/Update project under the mixer (name defaults to song title), stems as 16-bit WAV in OPFS projects/<id>/ (~42 MB per 4-stem 4-min project, size shown), meta index with song/model identity, per-stem semitones/gain/mute/detach, loop region, timestamps; Projects list in Songs tab (date/model/size, Load/Delete with confirm); load restores original from Saved songs when present, else stems-only with Original disabled + honest status; no-OPFS disables saving, quota errors surfaced loud | 90 |
