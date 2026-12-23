@@ -34,11 +34,14 @@ export function createPicker(opts: {
   placeholder: string;
   options: PickerOption[];
   onChange: (value: string) => void;
+  /** Whole picker inert (e.g. while a separation is running, bug #5). */
+  disabled?: boolean;
 }): HTMLElement {
   const wrap = el("div", "picker");
   const current = opts.options.find((o) => o.value === opts.value);
   const button = el("button", "picker-btn");
   button.type = "button";
+  button.disabled = !!opts.disabled;
   button.setAttribute("aria-label", opts.ariaLabel);
   button.setAttribute("aria-haspopup", "listbox");
   button.setAttribute("aria-expanded", "false");
@@ -122,6 +125,7 @@ export function createFileButton(opts: {
   label: string;
   accept: string;
   onFile: (file: File) => void;
+  disabled?: boolean;
 }): HTMLElement {
   const wrap = el("div", "file-button");
   const input = el("input", "hidden-file");
@@ -135,6 +139,7 @@ export function createFileButton(opts: {
   };
   const button = el("button", "", opts.label);
   button.type = "button";
+  button.disabled = !!opts.disabled;
   button.onclick = () => input.click();
   wrap.append(button, input);
   return wrap;

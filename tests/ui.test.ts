@@ -63,6 +63,28 @@ describe("PWA shell (jsdom)", () => {
     vi.unstubAllGlobals();
   });
 
+  it("shows version, Cancel is inert while idle, dead stored model falls back (bug #5)", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(catalogCsv)));
+    // Older build stored HTDemucs (engine pending) as active separation model.
+    localStorage.setItem("out-of-pitch:active-models", JSON.stringify({ separation: "htdemucs-ft" }));
+    const root = document.createElement("div");
+    document.body.append(root);
+    await new App(root).init();
+
+    // Version visible, so a stale cached build is obvious.
+    expect(root.querySelector(".tagline")?.textContent).toContain("v0.4.2");
+    // Studio is not stuck on the dead model: falls back to a runnable one.
+    const modelButton = root.querySelector('button[aria-label="Separation model"]') as HTMLButtonElement;
+    expect(modelButton.textContent).toContain("Spleeter 2-stem");
+    expect(modelButton.textContent).not.toContain("HTDemucs");
+    // Cancel only live while something runs; Separate needs a song first.
+    const buttons = [...root.querySelectorAll("button")] as HTMLButtonElement[];
+    expect(buttons.find((b) => b.textContent === "Cancel")!.disabled).toBe(true);
+    expect(buttons.find((b) => b.textContent === "Separate into stems")!.disabled).toBe(true);
+    localStorage.removeItem("out-of-pitch:active-models");
+    vi.unstubAllGlobals();
+  });
+
   it("YouTube tab has search (bug #4) and a result lists formats", async () => {
     const fetchMock = vi.fn(async (url: string) => {
       const u = String(url);

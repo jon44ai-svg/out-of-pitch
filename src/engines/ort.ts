@@ -40,13 +40,34 @@ export function loadOrt(): Promise<OrtModule> {
 }
 
 export async function createSession(modelBytes: ArrayBuffer): Promise<OrtSession> {
-  const ort = await loadOrt();
-  const providers = currentCapabilities().providers;
-  try {
-    return await ort.InferenceSession.create(modelBytes, { executionProviders: providers });
-  } catch {
-    return ort.InferenceSession.create(modelBytes, { executionProviders: ["wasm"] });
-  }
+  // Serialized with inference (see runSerialized): creating a WebGPU session
+  // while another run is in flight hits the same shared-provider collision.
+  return runSerialized(async () => {
+    const ort = await loadOrt();
+    const providers = currentCapabilities().providers;
+    try {
+      return await ort.InferenceSession.create(modelBytes, { executionProviders: providers });
+    } catch {
+      return ort.InferenceSession.create(modelBytes, { executionProviders: ["wasm"] });
+    }
+  });
+}
+
+/**
+ * Bug #5 ("Separation failed: Session already started"): ONNX Runtime Web
+ * rejects a second session.run() while one is already in flight — and the
+ * WebGPU provider is shared, so even runs on *different* sessions (a second
+ * tap on Separate, or re-separating right after Cancel while the old
+ * segment was still computing) collide. Inference is GPU-bound anyway, so
+ * serialize every run through one queue; a queued run simply waits its
+ * turn instead of failing. A rejected run must not poison the queue.
+ */
+let inferenceQueue: Promise<unknown> = Promise.resolve();
+
+export function runSerialized<T>(task: () => Promise<T>): Promise<T> {
+  const result = inferenceQueue.then(task, task);
+  inferenceQueue = result.catch(() => undefined);
+  return result;
 }
 
 export async function runModel(
@@ -54,10 +75,12 @@ export async function runModel(
   input: Float32Array,
   dims: number[],
 ): Promise<Float32Array> {
-  const ort = await loadOrt();
-  const inputName = session.inputNames[0];
-  const tensor = new ort.Tensor("float32", input, dims);
-  const results = await session.run({ [inputName]: tensor });
-  const output = Object.values(results)[0];
-  return output.data;
+  return runSerialized(async () => {
+    const ort = await loadOrt();
+    const inputName = session.inputNames[0];
+    const tensor = new ort.Tensor("float32", input, dims);
+    const results = await session.run({ [inputName]: tensor });
+    const output = Object.values(results)[0];
+    return output.data;
+  });
 }

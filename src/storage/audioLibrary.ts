@@ -16,6 +16,12 @@ export interface SavedSong {
   durationSec: number;
   mimeType: string;
   addedAt: number;
+  /**
+   * Stable identity of the source (e.g. "youtube:<videoUrl>:<formatId>").
+   * Re-downloading the same source replaces the entry even if the byte
+   * size differs slightly, instead of piling up near-duplicates (bug #5).
+   */
+  sourceKey?: string;
 }
 
 const INDEX_KEY = "out-of-pitch:saved-songs";
@@ -37,10 +43,15 @@ export function parseSongIndex(raw: string | null): SavedSong[] {
   }
 }
 
-/** Insert or replace (same id, or same title+size = same file re-uploaded). Newest first. */
+/**
+ * Insert or replace (same id, same sourceKey = same source re-fetched, or
+ * same title+size = same file re-uploaded). Newest first.
+ */
 export function upsertSong(songs: SavedSong[], song: SavedSong): SavedSong[] {
   const rest = songs.filter(
-    (s) => s.id !== song.id && !(s.title === song.title && s.sizeBytes === song.sizeBytes),
+    (s) => s.id !== song.id &&
+      !(song.sourceKey && s.sourceKey === song.sourceKey) &&
+      !(s.title === song.title && s.sizeBytes === song.sizeBytes),
   );
   return [song, ...rest];
 }
@@ -87,8 +98,10 @@ export class AudioLibrary {
   }
 
   /** Store the original bytes + index entry. Returns the saved record. */
-  async add(blob: Blob, title: string, origin: string, durationSec: number): Promise<SavedSong> {
-    const existing = this.list().find((s) => s.title === title && s.sizeBytes === blob.size);
+  async add(blob: Blob, title: string, origin: string, durationSec: number, sourceKey?: string): Promise<SavedSong> {
+    const existing = this.list().find(
+      (s) => (sourceKey && s.sourceKey === sourceKey) || (s.title === title && s.sizeBytes === blob.size),
+    );
     const song: SavedSong = {
       id: existing?.id ?? `song-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
       title,
@@ -97,6 +110,7 @@ export class AudioLibrary {
       durationSec,
       mimeType: blob.type || "audio/*",
       addedAt: existing?.addedAt ?? Date.now(),
+      sourceKey: sourceKey ?? existing?.sourceKey,
     };
     const dir = await opfsAudioDir();
     if (dir) {

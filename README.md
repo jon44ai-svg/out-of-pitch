@@ -6,7 +6,7 @@ YouTube source, which goes through a small local companion (see below).
 
 **Live:** https://jon44ai-svg.github.io/out-of-pitch/ (GitHub Pages, deployed by Actions on every push to `main`)
 
-## What it does (v0.4)
+## What it does (v0.4.2)
 
 - **Studio** — pick a song from **Saved songs** (every upload / YouTube fetch
   is kept in OPFS and stays selectable across model switches and reloads;
@@ -27,7 +27,12 @@ YouTube source, which goes through a small local companion (see below).
   language first), you choose the bitrate, it downloads and lands in the
   Studio. Higher bitrate = better separation input. (Search needs a current
   companion: on the phone re-run with `UPDATE=1 zsh companion/termux.zsh`.)
-- **PWA** — installable, offline app shell; models persist in OPFS.
+- **PWA** — installable, offline app shell; models persist in OPFS. The
+  version is shown under the title; the shell is network-first and an
+  "update ready" banner appears instead of silently running a stale build.
+  Separation is single-flight (controls disable while running, Cancel only
+  while busy) and ONNX inference is serialized, so a second tap can't fail
+  with "Session already started" (bug #5).
 
 ## Runnable today vs catalogued
 

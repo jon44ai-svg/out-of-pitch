@@ -18,6 +18,19 @@ describe("saved-songs index (bug #1: uploaded song must stay selectable)", () =>
     expect(songs.map((s) => s.id)).toEqual(["c", "b"]);
   });
 
+  it("dedupes re-downloads of the same source even when size differs (bug #5)", () => {
+    const yt = { ...song("a", "Sia - Snowman", 2_900_000), sourceKey: "youtube:https://youtu.be/x:251" };
+    let songs = upsertSong([], yt);
+    songs = upsertSong(songs, song("b", "other.mp3", 200));
+    // Same video+format fetched again, slightly different byte count:
+    // replaces the old entry instead of a near-duplicate in Saved songs.
+    songs = upsertSong(songs, { ...yt, id: "c", sizeBytes: 2_910_000 });
+    expect(songs.map((x) => x.id)).toEqual(["c", "b"]);
+    // A different format of the same video is a different entry.
+    songs = upsertSong(songs, { ...yt, id: "d", sourceKey: "youtube:https://youtu.be/x:140" });
+    expect(songs.map((x) => x.id)).toEqual(["d", "c", "b"]);
+  });
+
   it("removes by id and tolerates a corrupt index", () => {
     expect(removeSong([song("a"), song("b")], "a").map((s) => s.id)).toEqual(["b"]);
     expect(parseSongIndex(null)).toEqual([]);

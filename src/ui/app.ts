@@ -17,6 +17,7 @@ import {
 } from "../youtube/companion";
 import { currentCapabilities } from "../runtime/capabilities";
 import { confirmDialog, createFileButton, createPicker } from "./controls";
+import { APP_VERSION } from "../version";
 
 type View = "studio" | "library" | "youtube" | "settings";
 
@@ -59,6 +60,14 @@ export class App {
   private playing: AudioBufferSourceNode[] = [];
   private status = "";
   private abort: AbortController | null = null;
+  // Bug #5: Separate stayed tappable while a separation ran; a second tap
+  // started a second engine and ORT failed with "Session already started".
+  // These flags make busy state explicit in the UI (disabled controls,
+  // Cancel only while something is actually running).
+  private separating = false;
+  private separatingModelId: string | null = null;
+  private downloadingModel = false;
+  private downloadingAudio = false;
   private installPrompt: { prompt(): Promise<void> } | null = null;
   private ytQuery = "";
   private ytResults: YoutubeSearchResult[] = [];
@@ -110,11 +119,11 @@ export class App {
   }
 
   /** Save freshly uploaded/fetched audio to the library and select it. */
-  private async saveAndSelect(blob: Blob, title: string, origin: string): Promise<void> {
+  private async saveAndSelect(blob: Blob, title: string, origin: string, sourceKey?: string): Promise<void> {
     this.source = await decodeAudioFile(blob, title, origin);
     this.stems = [];
     try {
-      const song = await this.audioLibrary.add(blob, title, origin, this.source.durationSec);
+      const song = await this.audioLibrary.add(blob, title, origin, this.source.durationSec, sourceKey);
       this.songs = this.audioLibrary.list();
       this.selectedSongId = song.id;
       saveSelectedSongId(song.id);
@@ -149,13 +158,35 @@ export class App {
 
   private activeModel(task: ModelTask): AudioModel | undefined {
     const active = loadActiveModels()[task];
-    return this.catalog.find((m) => m.id === active)
-      ?? this.catalog.find((m) => m.task === task && isRunnable(m.engine));
+    const chosen = this.catalog.find((m) => m.id === active);
+    // Bug #5: older builds let an engine-pending model (e.g. HTDemucs) be
+    // stored as the active separation model; after updating, the Studio
+    // stayed stuck on a model that cannot run. Fall back to a runnable
+    // one (prefer already-downloaded) instead of honouring the dead pick.
+    if (task === "separation" && chosen && !isRunnable(chosen.engine)) {
+      const runnable = this.catalog.filter((m) => m.task === task && isRunnable(m.engine));
+      return runnable.find((m) => this.readyIds.has(m.id)) ?? runnable[0] ?? chosen;
+    }
+    return chosen ?? this.catalog.find((m) => m.task === task && isRunnable(m.engine));
   }
 
   // ---------- download policy ----------
   private async ensureDownloaded(model: AudioModel): Promise<boolean> {
     if (this.readyIds.has(model.id)) return true;
+    if (this.downloadingModel) {
+      this.status = "A model download is already running — wait for it to finish (Cancel in the Studio stops it).";
+      this.render();
+      return false;
+    }
+    if (this.separating && this.separatingModelId !== model.id) {
+      // Called from the Library mid-separation: starting a download would
+      // steal the shared AbortController, so Cancel would stop the wrong
+      // job. runSeparation's own ensureDownloaded call (same model id) is
+      // the one legitimate path while `separating` is set.
+      this.status = "Separation is running — model downloads wait until it finishes or is cancelled.";
+      this.render();
+      return false;
+    }
     if (model.files.length === 0) {
       this.status = `${model.name} (${modelSizeLabel(model)}${model.sizeNote ? ` — ${model.sizeNote}` : ""}): ` +
         `engine not wired up yet, so there is nothing to download/run here today. Your song stays selected — pick Spleeter or MDX-Net to separate now.`;
@@ -171,9 +202,15 @@ export class App {
     if (this.settings.downloadPolicy === "ask") {
       const ok = await confirmDialog(`Download ${model.name}?`,
         `Size: ${size}\nLicense: ${model.license}\nFiles: ${model.files.map((f) => f.name).join(", ")}`);
-      if (!ok) return false;
+      if (!ok) {
+        this.status = `Download of ${model.name} cancelled — nothing was downloaded.`;
+        this.render();
+        return false;
+      }
     }
     this.abort = new AbortController();
+    this.downloadingModel = true;
+    this.render();
     try {
       await this.store.download(model, (done, total, fileName) => {
         this.status = `Downloading ${model.name} — ${fileName}: ${sizeLabel(done)}${total ? ` / ${sizeLabel(total)}` : ""}`;
@@ -183,9 +220,12 @@ export class App {
       this.status = `${model.name} downloaded and verified.`;
       return true;
     } catch (err) {
-      this.status = `Download failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.status = this.abort?.signal.aborted
+        ? `Download of ${model.name} cancelled.`
+        : `Download failed: ${err instanceof Error ? err.message : String(err)}`;
       return false;
     } finally {
+      this.downloadingModel = false;
       this.render();
     }
   }
@@ -199,7 +239,7 @@ export class App {
   private render(): void {
     this.root.replaceChildren();
     const header = el("header", "app-header");
-    header.append(el("h1", "", "out-of-pitch"), el("p", "tagline", "models · stems · pitch — local in your browser"));
+    header.append(el("h1", "", "out-of-pitch"), el("p", "tagline", `models · stems · pitch — local in your browser · v${APP_VERSION}`));
     if (this.installPrompt) {
       const install = el("button", "primary install-btn", "Install app");
       install.onclick = async () => {
@@ -236,6 +276,7 @@ export class App {
     section.append(el("h3", "", "1 · Song"));
     if (this.songs.length) {
       const songPicker = createPicker({
+        disabled: this.separating || this.downloadingAudio,
         ariaLabel: "Saved songs (already uploaded)",
         value: this.selectedSongId ?? "",
         placeholder: "— select a saved song —",
@@ -263,6 +304,7 @@ export class App {
       section.append(songLabel);
       if (this.selectedSongId) {
         const remove = el("button", "", "Remove selected song from library");
+        remove.disabled = this.separating || this.downloadingAudio;
         remove.onclick = async () => {
           const song = this.songs.find((s) => s.id === this.selectedSongId);
           await this.audioLibrary.delete(this.selectedSongId!);
@@ -281,6 +323,7 @@ export class App {
 
     const uploadLabel = el("div", "field", "…or upload a new music file");
     uploadLabel.append(createFileButton({
+      disabled: this.separating || this.downloadingAudio,
       label: "Upload a music file…",
       accept: "audio/*,.wav,.mp3,.flac,.ogg,.opus,.m4a,.webm",
       onFile: async (file) => {
@@ -314,6 +357,7 @@ export class App {
     // runnable models selectable, the rest grouped below, disabled, with
     // the reason and size visible before you tap anything.
     const modelPicker = createPicker({
+      disabled: this.separating,
       ariaLabel: "Separation model",
       value: active?.id ?? "",
       placeholder: "— select a separation model —",
@@ -353,11 +397,20 @@ export class App {
         `Your song stays selected above — pick a model under "Works in this browser" to separate now.`));
     }
 
-    const separate = el("button", "primary", "Separate into stems");
-    separate.disabled = !this.source || !chosen || !isRunnable(chosen.engine);
+    const separate = el("button", "primary", this.separating ? "Separating…" : "Separate into stems");
+    separate.disabled = this.separating || this.downloadingModel || this.downloadingAudio ||
+      !this.source || !chosen || !isRunnable(chosen.engine);
     separate.onclick = () => { if (chosen) void this.runSeparation(chosen.id); };
+    // Bug #5: Cancel sat enabled while idle (and after a failure), inviting
+    // taps that did nothing or aborted a stale controller. It is only
+    // live while a separation or model download is actually running.
     const cancel = el("button", "", "Cancel");
-    cancel.onclick = () => this.abort?.abort();
+    cancel.disabled = !this.separating && !this.downloadingModel;
+    cancel.onclick = () => {
+      this.status = "Cancelling… (the current segment/download chunk finishes first)";
+      this.renderStatus();
+      this.abort?.abort();
+    };
     const row = el("div", "row");
     row.append(separate, cancel);
     if (!this.source) row.append(el("span", "meta", "Select or upload a song first."));
@@ -370,24 +423,45 @@ export class App {
   private async runSeparation(modelId: string): Promise<void> {
     const model = this.catalog.find((m) => m.id === modelId);
     if (!model || !this.source || !model.engine) return;
-    if (!(await this.ensureDownloaded(model))) return;
-    setActiveModel("separation", model.id);
-    this.abort = new AbortController();
-    this.status = `Separating with ${model.name}… (first run also downloads ONNX Runtime)`;
+    // Bug #5: no re-entry guard — a second tap while separating started a
+    // second engine and ORT threw "Session already started". One run at a
+    // time, from the moment Separate is tapped (download phase included).
+    if (this.separating || this.downloadingModel || this.downloadingAudio) {
+      this.status = "Already busy — wait for the current separation/download to finish, or Cancel it first.";
+      this.renderStatus();
+      return;
+    }
+    const source = this.source;
+    this.separating = true;
+    this.separatingModelId = model.id;
     this.render();
     let engine;
     try {
+      if (!(await this.ensureDownloaded(model))) return;
+      setActiveModel("separation", model.id);
+      this.abort = new AbortController();
+      this.status = `Separating "${source.title}" with ${model.name}… (first run also downloads ONNX Runtime)`;
+      this.render();
       engine = await ENGINE_FACTORIES[model.engine](model, this.store);
-      const stems = await engine.separate(this.source.pcm, this.source.sampleRate, (fraction) => {
+      const stems = await engine.separate(source.pcm, source.sampleRate, (fraction) => {
         this.status = `Separating with ${model.name}… ${Math.round(fraction * 100)}%`;
         this.renderStatus();
       }, this.abort.signal);
       this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, muted: false, rendered: null }));
       this.status = `Stems ready: ${stems.map((s) => s.name).join(", ")}. Pitch each one below.`;
     } catch (err) {
-      this.status = `Separation failed: ${err instanceof Error ? err.message : String(err)}`;
+      const message = err instanceof Error ? err.message : String(err);
+      // Cancelling is not a failure; and translate ORT's cryptic
+      // concurrency error if it ever surfaces again despite the queue.
+      this.status = message.includes("cancelled")
+        ? "Separation cancelled. Song and model are still selected — tap Separate to run again."
+        : message.includes("Session already started")
+          ? "Separation failed: another inference was still running. Wait a few seconds and tap Separate again."
+          : `Separation failed: ${message}`;
     } finally {
       await engine?.dispose().catch(() => undefined);
+      this.separating = false;
+      this.separatingModelId = null;
       this.render();
     }
   }
@@ -586,6 +660,7 @@ export class App {
     const row = el("div", "row");
     if (model.files.length && !ready && isRunnable(model.engine)) {
       const download = el("button", "", `Download (${modelSizeLabel(model)})`);
+      download.disabled = this.separating || this.downloadingModel;
       download.onclick = () => void this.ensureDownloaded(model);
       row.append(download);
     }
@@ -594,6 +669,7 @@ export class App {
     }
     if (ready) {
       const remove = el("button", "", "Delete download");
+      remove.disabled = this.separating || this.downloadingModel;
       remove.onclick = async () => {
         await this.store.deleteModel(model);
         this.readyIds.delete(model.id);
@@ -763,7 +839,12 @@ export class App {
         el("td", "", `${format.language ?? ""}${format.original ? " (original)" : ""}`),
       );
       const use = el("button", "", "Use this");
+      use.disabled = this.downloadingAudio || this.separating;
       use.onclick = async () => {
+        if (this.downloadingAudio || this.separating) return;
+        this.downloadingAudio = true;
+        use.disabled = true;
+        use.textContent = "Downloading…";
         this.status = `Downloading ${format.codec} ${format.bitrateKbps} kbps…`;
         this.renderStatus();
         try {
@@ -776,13 +857,16 @@ export class App {
             this.renderStatus();
           });
           await this.saveAndSelect(blob, title,
-            `YouTube · ${format.codec}/${format.container} · ${format.bitrateKbps} kbps · ${(format.sampleRateHz / 1000).toFixed(1)} kHz · ${sizeLabel(blob.size)}`);
+            `YouTube · ${format.codec}/${format.container} · ${format.bitrateKbps} kbps · ${(format.sampleRateHz / 1000).toFixed(1)} kHz · ${sizeLabel(blob.size)}`,
+            `youtube:${videoUrl}:${format.id}`);
           this.view = "studio";
           if (!this.status.startsWith("Loaded, but")) {
             this.status = `Loaded from YouTube at ${format.bitrateKbps} kbps and saved to Saved songs. Choose a separation model.`;
           }
         } catch (err) {
           this.status = `Download failed: ${err instanceof Error ? err.message : String(err)}`;
+        } finally {
+          this.downloadingAudio = false;
         }
         this.render();
       };

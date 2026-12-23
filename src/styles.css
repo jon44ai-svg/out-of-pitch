@@ -164,3 +164,25 @@ input[type="range"]::-moz-range-thumb {
   table.formats th:nth-child(6), table.formats td:nth-child(6) { display: none; }
   table.formats { font-size: 0.9rem; }
 }
+
+/* Bug #5: long-pressing a button selected its text ("stems" highlighted,
+   Copy/Select-all menu over the Studio). Controls and chrome are not
+   selectable; status/meta text stays selectable so errors can be copied. */
+button, .tab, .picker-btn, .picker-option, .picker-group,
+h1, h2, h3, h4, .field, .tagline, .pitch-label {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+input, textarea { -webkit-user-select: text; user-select: text; }
+
+/* Bug #5: "update ready" banner (main.ts) — a new service worker took over
+   but this page still runs the old bundle until reloaded. */
+.update-banner {
+  position: fixed; left: 12px; right: 12px; bottom: 12px; z-index: 60;
+  display: flex; gap: 10px; align-items: center; justify-content: space-between;
+  background: var(--surface-2); color: var(--text);
+  border: 1px solid var(--accent); border-radius: 12px; padding: 10px 14px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+}
+.update-banner button { flex: none; }
