@@ -1215,11 +1215,18 @@ export class App {
       }},
       { title: "Logs", keywords: "logs export copy clipboard debug sections", build: (box) => {
         box.append(el("p", "meta", "Choose sections, then copy or export. Logs stay on this device until you share them."));
-        const checks = new Map<string, HTMLInputElement>();
+        const checks = new Map<string, { checked: boolean }>();
         for (const name of LOG_SECTIONS) {
-          const row = el("label", "row");
-          const check = el("input"); check.type = "checkbox"; check.checked = true;
-          checks.set(name, check); row.append(check, el("span", "", name)); box.append(row);
+          const state = { checked: true };
+          checks.set(name, state);
+          const toggle = el("button", "toggle on", `✓ ${name}`);
+          toggle.type = "button";
+          toggle.onclick = () => {
+            state.checked = !state.checked;
+            toggle.className = state.checked ? "toggle on" : "toggle";
+            toggle.textContent = `${state.checked ? "✓" : "○"} ${name}`;
+          };
+          box.append(toggle);
         }
         const collect = () => this.log
           .filter((e) => checks.get(e.section)?.checked)

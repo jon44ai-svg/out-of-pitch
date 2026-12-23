@@ -1,6 +1,18 @@
 # Termux setup changelog — Jon's realme 11 Pro+ (Dimensity 7050)
 Updated on change. Newest first.
 
+## 2026-12-23 night — bug #7 fix (v0.7.1): SCNet companion via onnxruntime
+- SCNet 4-stem companion separation no longer needs torch/audio-separator:
+  companion runs it natively (`companion/scnet_separate.py`) with Termux
+  `python-onnxruntime` + `python-numpy` (already installed). Model downloads
+  once (~12 MB, sha256-checked) to `~/.cache/out-of-pitch-companion/models`.
+- Companion now finds audio-separator in `~/oop-venv` (not only PATH) and
+  uses `~/.cache/out-of-pitch-companion/tmp` instead of `/tmp`.
+- To pick this up on the phone: `UPDATE=1 zsh ~/companion-termux.zsh`
+  (now also restarts the running companion; setup script checks/installs
+  python-onnxruntime + python-numpy). PWA falls back to browser separation
+  if the companion cannot separate.
+
 ## 2026-12-23 evening — native companion separation (torch on Android)
 - Python: Termux system Python **3.14.11** (`/data/data/com.termux/files/usr/bin/python3`)
 - uv: installed; rule learned — `uv tool install` isolated envs resolve from

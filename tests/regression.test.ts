@@ -57,3 +57,13 @@ describe("companion update regression: curl resume vs GitHub tarball", () => {
     expect(script).toContain("TARBALL.part");
   });
 });
+
+describe("no Android-default components (bug #7 screenshots)", () => {
+  it("no native checkbox/select; file input hidden", async () => {
+    const fs = await import("node:fs");
+    const app = fs.readFileSync("src/ui/app.ts", "utf8");
+    const css = fs.readFileSync("src/styles.css", "utf8");
+    expect(app).not.toContain('type = "checkbox"');
+    expect(css).toContain(".hidden-file { display: none !important");
+  });
+});

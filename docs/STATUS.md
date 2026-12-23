@@ -1,4 +1,4 @@
-# out-of-pitch feature status — updated 2026-12-23 17:52 IST (v0.7.0 shipped)
+# out-of-pitch feature status — updated 2026-12-23 night IST (v0.7.1, bug #7 fix)
 
 | # | Feature | Status | % |
 |---|---|---|---|
@@ -21,8 +21,8 @@
 | 17 | Medium articles | medium-lessons.md (9 sources) | 100 |
 | 18 | Sorted research files + zip | README index + GLOSSARY + zip attached in chat | 100 |
 
-Tests: 91 passing (unit/integration/e2e/perf/regression/features).
+Tests: 99 passing (unit/integration/e2e/perf/regression/features).
 Next wave: worker separation, MDX-variant engines, coi-serviceworker. SCNet phone test pending (eco, 162 s song).
 | 19 | Companion downloads Android/iPhone/computer | YouTube tab download box | 100 |
 | 20 | Native Android (Capacitor, not RN) | android/ project + CI APK workflow | 80 |
-| 21 | Local vs native companion compute choice | Settings picker + /capabilities + /separate | 90 |
+| 21 | Local vs native companion compute choice | Settings picker + /capabilities + /separate; SCNet native in Termux companion via onnxruntime (bug #7, v0.7.1), browser fallback | 95 |

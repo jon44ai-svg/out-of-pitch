@@ -261,9 +261,27 @@ async function ensureScnetModel(modelFile) {
   try {
     if (digest(await readFile(path)) === sha256) return path;
   } catch { /* not downloaded yet */ }
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`Downloading ${modelFile} failed (HTTP ${response.status}).`);
-  const bytes = Buffer.from(await response.arrayBuffer());
+  // First run downloads the model (12-45 MB). Node fetch first; curl as
+  // fallback (proxy envs, flaky networks -- curl retries/resumes better).
+  let bytes = null;
+  let fetchError = "";
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(180_000) });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    bytes = Buffer.from(await response.arrayBuffer());
+  } catch (err) {
+    fetchError = String(err.message || err);
+  }
+  if (!bytes || digest(bytes) !== sha256) {
+    try {
+      await run("curl", ["-fL", "--retry", "3", "--retry-all-errors", "-o", `${path}.part`, url]);
+      bytes = await readFile(`${path}.part`);
+    } catch (err) {
+      throw new Error(`Downloading ${modelFile} failed (${fetchError || "sha256 mismatch"}; ` +
+        `curl fallback: ${String(err.stderr || err.message).slice(-200)}). ` +
+        `Check the companion's network and tap Separate again -- the download is cached once it succeeds.`);
+    }
+  }
   if (digest(bytes) !== sha256) throw new Error(`Downloaded ${modelFile} failed its sha256 check; not using it.`);
   await writeFile(`${path}.part`, bytes);
   await rename(`${path}.part`, path);
