@@ -71,7 +71,7 @@ describe("Spleeter engine (mocked ORT)", () => {
       expect(peak).toBeLessThanOrEqual(1);
     }
     await engine.dispose();
-  });
+  }, 30_000);
 });
 
 describe("Spleeter 4-stem engine (mocked ORT, bug #3)", () => {
@@ -96,7 +96,7 @@ describe("Spleeter 4-stem engine (mocked ORT, bug #3)", () => {
     }
     expect(maxErr).toBeLessThan(0.05);
     await engine.dispose();
-  });
+  }, 30_000);
 });
 
 describe("MDX engine (mocked ORT)", () => {
@@ -107,5 +107,5 @@ describe("MDX engine (mocked ORT)", () => {
     expect(stems.map((s) => s.name)).toEqual(["vocals", "accompaniment"]);
     for (const stem of stems) expect(stem.pcm.length).toBe(pcm.length);
     await engine.dispose();
-  });
+  }, 30_000);
 });

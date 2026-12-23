@@ -7,6 +7,7 @@
 # "run it again" — it continues where it left off.
 #
 # Env knobs:
+#   AUTO_UPDATE=1  check GitHub version, update+restart if newer (default on)
 #   UPDATE=1     re-download the repo tarball + upgrade yt-dlp
 #   PORT=8788    companion port (also change it in PWA Settings)
 #   SKIP_START=1 do setup only, don't start the server (for testing)
@@ -165,3 +166,14 @@ log "starting — leave Termux running in the background; Ctrl+C stops it."
 log "PWA: https://jon44ai-svg.github.io/out-of-pitch/  (YouTube tab)"
 cd "$APP_DIR" || die "cannot cd to $APP_DIR"
 exec env PORT="$PORT" PATH="$PATH" node companion/server.mjs
+
+# Self-update check (Jon 2026-12-23): tell version + whether update exists.
+if [[ "${AUTO_UPDATE:-1}" == 1 && -z "${UPDATE:-}" && -f "$APP_DIR/companion/VERSION" ]]; then
+  CUR=$(cat "$APP_DIR/companion/VERSION")
+  LATEST=$(curl -fsSL https://raw.githubusercontent.com/jon44ai-svg/out-of-pitch/main/package.json 2>/dev/null | grep -o '"version": *"[^"]*"' | head -1 | cut -d'"' -f4)
+  echo "companion version: $CUR (latest: ${LATEST:-unknown})"
+  if [[ -n "$LATEST" && "$LATEST" != "$CUR" ]]; then
+    echo "Update available $CUR -> $LATEST, updating..."
+    UPDATE=1 exec zsh "$0"
+  fi
+fi
