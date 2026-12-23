@@ -7,9 +7,14 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: main
+      # This repo uses SHA-256 object format; actions/checkout's git client
+      # fails with "mismatched algorithms: client sha1; server sha256".
+      # Download the tarball instead.
+      - name: Download source tarball
+        run: |
+          curl -fsSL -H "Authorization: Bearer ${{ github.token }}" \
+            "https://api.github.com/repos/${{ github.repository }}/tarball/main" -o /tmp/src.tar.gz
+          tar -xzf /tmp/src.tar.gz --strip-components=1
       - uses: actions/setup-node@v4
         with:
           node-version: 22
