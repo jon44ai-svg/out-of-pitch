@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../src/ui/app";
+import { version as pkgVersion } from "../package.json";
 
 const catalogCsv = readFileSync("public/models.csv", "utf8");
 
@@ -72,7 +73,7 @@ describe("PWA shell (jsdom)", () => {
     await new App(root).init();
 
     // Version visible, so a stale cached build is obvious.
-    expect(root.querySelector(".tagline")?.textContent).toContain("v0.4.2");
+    expect(root.querySelector(".tagline")?.textContent).toContain(`v${pkgVersion}`);
     // Studio is not stuck on the dead model: falls back to a runnable one.
     const modelButton = root.querySelector('button[aria-label="Separation model"]') as HTMLButtonElement;
     expect(modelButton.textContent).toContain("Spleeter 2-stem");

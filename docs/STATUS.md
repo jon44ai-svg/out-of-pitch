@@ -1,4 +1,4 @@
-# out-of-pitch feature status — updated 2026-12-23 15:27 IST (v0.5.0 shipped)
+# out-of-pitch feature status — updated 2026-12-23 17:09 IST (v0.6.2 shipped)
 
 | # | Feature | Status | % |
 |---|---|---|---|
@@ -23,3 +23,6 @@
 
 Tests: 71 passing (unit/integration/e2e/perf/regression/features).
 Next wave (by 16:30 if time): worker separation, SCNet/MDX-variant engines, coi-serviceworker.
+| 19 | Companion downloads Android/iPhone/computer | YouTube tab download box | 100 |
+| 20 | Native Android (Capacitor, not RN) | android/ project + CI APK workflow | 80 |
+| 21 | Local vs native companion compute choice | Settings picker + /capabilities + /separate | 90 |
