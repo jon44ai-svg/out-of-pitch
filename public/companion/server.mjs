@@ -393,6 +393,12 @@ const server = createServer(async (req, res) => {
           return json(res, err.status || 500, { error: String(err.message || err) });
         }
       }
+      // Spleeter fp16 files are browser-engine models; audio-separator
+      // rejects them ("not found in supported model files"). 501 makes
+      // the PWA fall back to its local engine instead of dead-ending.
+      if (/^(vocals|accompaniment|drums|bass|piano|other)\.fp16\.onnx$/.test(model)) {
+        return json(res, 501, { error: `Companion separation failed (501): ${model} is a browser model, not supported by audio-separator` });
+      }
       const sep = await findAudioSeparator();
       if (!sep) return json(res, 501, { error: AUDIO_SEPARATOR_HINT });
       const dir = await makeWorkDir();
