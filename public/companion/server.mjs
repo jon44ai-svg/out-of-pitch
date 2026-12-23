@@ -22,8 +22,13 @@
  */
 import { createServer } from "node:http";
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { pathToFileURL } from "node:url";
 
 const execFileAsync = promisify(execFile);
 const PORT = Number(process.env.PORT || 8787);
@@ -31,7 +36,8 @@ const GRAYJAY_YT_CONFIG = "https://plugins.grayjay.app/Youtube/YoutubeConfig.jso
 
 function cors(res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+  // POST included: /separate sends audio/wav, which preflights (bug #7).
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Range");
   // HTTPS PWA (GitHub Pages) -> http://localhost needs Private Network Access.
   res.setHeader("Access-Control-Allow-Private-Network", "true");
@@ -154,6 +160,165 @@ async function which(cmd) {
   try { await run("sh", ["-c", `command -v ${cmd}`]); return cmd; } catch { return null; }
 }
 
+/**
+ * Bug #7 ("Android unsupported"): separation used to check only PATH for
+ * audio-separator and then claim Android could not run it. In reality
+ * Jon's Termux has python-torch/python-onnxruntime packages and
+ * audio-separator in ~/oop-venv (off PATH), and SCNet is not an
+ * audio-separator model anyway -- it runs natively here via
+ * scnet_separate.py (onnxruntime + numpy, no torch).
+ */
+export const SCNET_MODELS = {
+  "scnet.int8.onnx": {
+    url: "https://huggingface.co/audiojs/scnet/resolve/main/scnet.int8.onnx",
+    sha256: "98228931494151762a1c4ab1ec7899a894b1f81fd4a509921a9d2f9bacc50845",
+  },
+  "scnet-large.int8.onnx": {
+    url: "https://huggingface.co/audiojs/scnet-large/resolve/main/scnet-large.int8.onnx",
+    sha256: "b2dc586a1e0e6c0afe4915e9057ea29111397b7bbf589edc3d85de91de79cd72",
+  },
+};
+export const isScnetModelFile = (name) => Object.hasOwn(SCNET_MODELS, name ?? "");
+
+export function audioSeparatorCandidates(env = process.env, home = homedir()) {
+  return [
+    env.OOP_AUDIO_SEPARATOR,
+    env.VIRTUAL_ENV && join(env.VIRTUAL_ENV, "bin", "audio-separator"),
+    join(home, "oop-venv", "bin", "audio-separator"),
+    join(home, ".local", "bin", "audio-separator"),
+    "audio-separator",
+  ].filter(Boolean);
+}
+
+export function pythonCandidates(env = process.env, home = homedir()) {
+  return [
+    env.OOP_PYTHON,
+    join(home, "oop-venv", "bin", "python"),
+    "python3",
+    "python",
+  ].filter(Boolean);
+}
+
+async function findExecutable(candidates) {
+  for (const candidate of candidates) {
+    if (!candidate.includes("/")) {
+      if (await which(candidate)) return candidate;
+    } else {
+      try { await access(candidate, constants.X_OK); return candidate; } catch { /* next */ }
+    }
+  }
+  return null;
+}
+
+const findAudioSeparator = () => findExecutable(audioSeparatorCandidates());
+
+/** First python that can import onnxruntime+numpy (cached; import is slow). */
+let scnetPythonCache;
+async function findScnetPython() {
+  if (scnetPythonCache !== undefined) return scnetPythonCache;
+  scnetPythonCache = null;
+  for (const candidate of pythonCandidates()) {
+    const python = candidate.includes("/") ? await findExecutable([candidate]) : await which(candidate);
+    if (!python) continue;
+    try {
+      await execFileAsync(python, ["-c", "import onnxruntime, numpy"],
+        { timeout: 60_000, maxBuffer: 1024 * 1024 });
+      scnetPythonCache = python;
+      break;
+    } catch { /* try the next python */ }
+  }
+  return scnetPythonCache;
+}
+
+const SCNET_INSTALL_HINT =
+  "SCNet companion separation needs Python onnxruntime+numpy: Android/Termux " +
+  "`pkg install python-onnxruntime python-numpy` (then restart the companion); " +
+  "computer `pip install onnxruntime numpy`. Or switch Settings > Where separation " +
+  "runs back to This device -- SCNet also runs in the browser.";
+const AUDIO_SEPARATOR_HINT =
+  "This model needs audio-separator on the companion (looked on PATH, in " +
+  "~/oop-venv and ~/.local/bin). Android/Termux: Termux python-torch package + " +
+  "audio-separator in ~/oop-venv (see docs/termux-setup-changelog.md); computer: " +
+  "`uv tool install audio-separator`. SCNet 4-stem needs none of that -- it runs " +
+  "via onnxruntime (pkg install python-onnxruntime python-numpy).";
+
+/** Cache/work dirs under HOME: Termux has no /tmp (bug #7). */
+function companionCacheDir() {
+  return process.env.OOP_CACHE_DIR || join(homedir(), ".cache", "out-of-pitch-companion");
+}
+async function makeWorkDir() {
+  const base = join(companionCacheDir(), "tmp");
+  await mkdir(base, { recursive: true });
+  return mkdtemp(join(base, "oop-sep-"));
+}
+
+async function ensureScnetModel(modelFile) {
+  const { url, sha256 } = SCNET_MODELS[modelFile];
+  const dir = process.env.OOP_MODEL_DIR || join(companionCacheDir(), "models");
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, modelFile);
+  const digest = (buf) => createHash("sha256").update(buf).digest("hex");
+  try {
+    if (digest(await readFile(path)) === sha256) return path;
+  } catch { /* not downloaded yet */ }
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Downloading ${modelFile} failed (HTTP ${response.status}).`);
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (digest(bytes) !== sha256) throw new Error(`Downloaded ${modelFile} failed its sha256 check; not using it.`);
+  await writeFile(`${path}.part`, bytes);
+  await rename(`${path}.part`, path);
+  return path;
+}
+
+async function findScnetScript() {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    join(here, "scnet_separate.py"),
+    join(here, "..", "companion", "scnet_separate.py"),
+    join(here, "..", "public", "companion", "scnet_separate.py"),
+  ];
+  for (const candidate of candidates) {
+    try { await access(candidate, constants.R_OK); return candidate; } catch { /* next */ }
+  }
+  return null;
+}
+
+/** Native SCNet separation; returns [{name, wavBase64}] in stem order. */
+async function runScnetSeparation(modelFile, wavBuffer, heaviness) {
+  const script = await findScnetScript();
+  if (!script) {
+    const err = new Error("scnet_separate.py is missing next to the companion server. " +
+      "Update the companion (phone: UPDATE=1 zsh ~/companion-termux.zsh).");
+    err.status = 501;
+    throw err;
+  }
+  const python = await findScnetPython();
+  if (!python) {
+    const err = new Error(SCNET_INSTALL_HINT);
+    err.status = 501;
+    throw err;
+  }
+  const modelPath = await ensureScnetModel(modelFile);
+  const dir = await makeWorkDir();
+  try {
+    await writeFile(join(dir, "input.wav"), wavBuffer);
+    try {
+      await run(python, [script, "--model", modelPath, "--input", join(dir, "input.wav"),
+        "--output-dir", dir, "--heaviness", heaviness]);
+    } catch (err) {
+      const detail = String(err.stderr || err.message).slice(-600);
+      throw new Error(`Native SCNet separation failed: ${detail}`);
+    }
+    const stems = [];
+    for (const name of ["drums", "bass", "other", "vocals"]) {
+      stems.push({ name, wavBase64: (await readFile(join(dir, `${name}.wav`))).toString("base64") });
+    }
+    return stems;
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, `http://localhost:${PORT}`);
   try {
@@ -162,31 +327,48 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { ok: true, service: "out-of-pitch-companion", grayjayPluginConfig: GRAYJAY_YT_CONFIG });
     }
     if (url.pathname === "/capabilities") {
-      const sep = await which("audio-separator");
+      const [sep, scnetPython] = await Promise.all([findAudioSeparator(), findScnetPython()]);
+      const engines = [
+        scnetPython && "SCNet 4-stem (onnxruntime, native)",
+        sep && "audio-separator (native)",
+      ].filter(Boolean);
       return json(res, 200, {
         ok: true, youtube: true, suggest: true,
-        separation: !!sep,
-        separationEngine: sep ? "audio-separator (native)" : null,
-        hint: sep ? null : "Native separation needs a computer/server companion: uv tool install audio-separator there (torch has no Android wheels, so phone Termux cannot run it)",
+        separation: engines.length > 0,
+        separationEngine: engines.join(" + ") || null,
+        scnet: !!scnetPython,
+        audioSeparator: !!sep,
+        hint: engines.length ? null : SCNET_INSTALL_HINT,
       });
     }
     if (url.pathname === "/separate" && req.method === "POST") {
-      // Native companion separation: PWA sends WAV, companion runs
-      // audio-separator (UVR models, native CPU/GPU), returns stem WAVs as
-      // multipart-ish JSON with base64 (simple, localhost-only).
-      const sep = await which("audio-separator");
-      if (!sep) return json(res, 501, { error: "Native separation not installed. Run companion on a computer/server and: uv tool install audio-separator (torch has no Android wheels)" });
+      // Native companion separation: PWA sends WAV, companion returns stem
+      // WAVs as JSON with base64 (simple, localhost-only). SCNet runs via
+      // scnet_separate.py (onnxruntime+numpy, works in Android Termux);
+      // other models go to audio-separator (UVR/MDX/Demucs family). No
+      // silent model substitution: SCNet means SCNet, 4 stems.
       const model = url.searchParams.get("model") || "UVR-MDX-NET-Inst_HQ_3.onnx";
+      const heaviness = ["eco", "balanced", "max"].includes(url.searchParams.get("heaviness"))
+        ? url.searchParams.get("heaviness") : "eco";
       const chunks = []; for await (const c of req) chunks.push(c);
-      const { mkdtemp, writeFile, readdir, readFile, rm } = await import("node:fs/promises");
-      const { tmpdir } = await import("node:os");
-      const dir = await mkdtemp(`${tmpdir()}/oop-sep-`);
+      const wav = Buffer.concat(chunks);
+      if (isScnetModelFile(model)) {
+        try {
+          return json(res, 200, { stems: await runScnetSeparation(model, wav, heaviness) });
+        } catch (err) {
+          return json(res, err.status || 500, { error: String(err.message || err) });
+        }
+      }
+      const sep = await findAudioSeparator();
+      if (!sep) return json(res, 501, { error: AUDIO_SEPARATOR_HINT });
+      const dir = await makeWorkDir();
       try {
-        await writeFile(`${dir}/input.wav`, Buffer.concat(chunks));
-        await run(sep, ["--model_filename", model, "--output_dir", dir, "--output_format", "WAV", `${dir}/input.wav`]);
+        const { readdir } = await import("node:fs/promises");
+        await writeFile(join(dir, "input.wav"), wav);
+        await run(sep, ["--model_filename", model, "--output_dir", dir, "--output_format", "WAV", join(dir, "input.wav")]);
         const files = (await readdir(dir)).filter((f) => f.endsWith(".wav") && f !== "input.wav");
         const stems = [];
-        for (const f of files) stems.push({ name: f.replace(/.*\(([^)]+)\).*/, "$1").toLowerCase(), wavBase64: (await readFile(`${dir}/${f}`)).toString("base64") });
+        for (const f of files) stems.push({ name: f.replace(/.*\(([^)]+)\).*/, "$1").toLowerCase(), wavBase64: (await readFile(join(dir, f))).toString("base64") });
         if (!stems.length) return json(res, 500, { error: "Companion separation produced no stems." });
         return json(res, 200, { stems });
       } finally { await rm(dir, { recursive: true, force: true }).catch(() => {}); }

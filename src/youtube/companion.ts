@@ -140,20 +140,42 @@ export async function fetchSuggestions(companionUrl: string, query: string): Pro
 export interface CompanionCapabilities {
   ok: boolean; youtube: boolean; separation: boolean;
   separationEngine: string | null; hint: string | null;
+  /** Bug #7: SCNet runs natively in the companion (onnxruntime, incl.
+   *  Android Termux); audioSeparator is the separate torch-based path. */
+  scnet?: boolean; audioSeparator?: boolean;
 }
 
 export async function fetchCapabilities(companionUrl: string): Promise<CompanionCapabilities> {
   return companionJson<CompanionCapabilities>(companionUrl, "/capabilities");
 }
 
+/**
+ * Bug #7: a companion that cannot separate (not installed, unreachable,
+ * old version) must not dead-end a model that also runs in this browser.
+ * The UI falls back to the local engine for these errors only -- a real
+ * mid-separation failure still surfaces as a failure.
+ */
+export function isCompanionUnavailable(message: string): boolean {
+  return /not installed|not reachable|onnxruntime is not|needs Python onnxruntime|needs audio-separator|scnet_separate\.py is missing|Companion separation failed \(501\)|Failed to fetch|NetworkError/i
+    .test(message);
+}
+
 /** Native companion separation: send WAV, get stem WAVs back. PWA = client only. */
 export async function separateViaCompanion(
-  companionUrl: string, wav: Blob, modelFile: string,
+  companionUrl: string, wav: Blob, modelFile: string, heaviness = "eco",
 ): Promise<{ name: string; wav: Blob }[]> {
-  const res = await fetch(
-    `${companionUrl.replace(/\/$/, "")}/separate?model=${encodeURIComponent(modelFile)}`,
-    { method: "POST", body: wav, headers: { "Content-Type": "audio/wav" } },
-  );
+  let res: Response;
+  try {
+    res = await fetch(
+      `${companionUrl.replace(/\/$/, "")}/separate?model=${encodeURIComponent(modelFile)}` +
+        `&heaviness=${encodeURIComponent(heaviness)}`,
+      { method: "POST", body: wav, headers: { "Content-Type": "audio/wav" } },
+    );
+  } catch {
+    throw new Error(
+      `Companion not reachable at ${companionUrl}. Start it with: npm run companion ` +
+        `(on the phone: zsh companion/termux.zsh; or set the companion URL in Settings).`);
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error ?? `Companion separation failed (${res.status}).`);
   return (data.stems as { name: string; wavBase64: string }[]).map((stem) => {

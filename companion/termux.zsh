@@ -22,7 +22,7 @@ APP_DIR="$HOME/out-of-pitch-main"
 TARBALL="$CACHE/out-of-pitch-main.tar.gz"
 REPO_URL="https://github.com/jon44ai-svg/out-of-pitch/archive/refs/heads/main.tar.gz"
 mkdir -p "$STATE"
-export PATH="$HOME/.local/bin:$PATH"   # uv tool installs land here
+export PATH="$HOME/oop-venv/bin:$HOME/.local/bin:$PATH"   # uv tools + audio-separator venv (bug #7: companion must find ~/oop-venv)
 
 log()  { print -P "%F{cyan}[companion]%f $*"; }
 ok()   { print -P "%F{green}  ok%f $*"; }
@@ -116,12 +116,45 @@ else
 fi
 touch "$STATE/setup-done"
 
+# ---------------------------------------------------------------- step 4b: SCNet native separation deps
+# Bug #7: SCNet 4-stem in companion mode needs only onnxruntime + numpy
+# (Termux packages; PyPI has no Android wheels -- never pip these).
+# Non-fatal: YouTube companion works without them, and the PWA falls
+# back to browser separation.
+log "Step 4b/5: SCNet companion deps (python-onnxruntime, python-numpy)"
+if python3 -c "import onnxruntime, numpy" >/dev/null 2>&1; then
+  ok "onnxruntime + numpy importable (SCNet companion separation ready)"
+else
+  retry 3 pkg install -y python-onnxruntime python-numpy \
+    || warn "could not install python-onnxruntime/python-numpy; SCNet will fall back to browser separation. Re-run to retry."
+  python3 -c "import onnxruntime, numpy" >/dev/null 2>&1 \
+    && ok "onnxruntime + numpy ready" \
+    || warn "onnxruntime/numpy still not importable; continuing (YouTube companion unaffected)."
+fi
+
 # ---------------------------------------------------------------- step 5: run
 log "Step 5/5: start companion on http://localhost:$PORT"
 if curl -fsS --max-time 2 "http://localhost:$PORT/health" >/dev/null 2>&1; then
-  ok "already running and healthy — nothing to do."
-  log "Open the PWA YouTube tab: https://jon44ai-svg.github.io/out-of-pitch/"
-  exit 0
+  if [[ -n "${UPDATE:-}" ]]; then
+    # Bug #7 follow-through: UPDATE downloaded new code, but the OLD
+    # server is still the one answering. Restart it or the update is a
+    # no-op and the phone keeps hitting the old /separate behaviour.
+    log "UPDATE set and an old companion is running — restarting it with the new code."
+    pkill -f "node companion/server.mjs" 2>/dev/null \
+      || warn "could not stop the old companion automatically; Ctrl+C it in its Termux session, then re-run."
+    for i in 1 2 3 4 5; do
+      curl -fsS --max-time 1 "http://localhost:$PORT/health" >/dev/null 2>&1 || break
+      sleep 1
+    done
+    if curl -fsS --max-time 1 "http://localhost:$PORT/health" >/dev/null 2>&1; then
+      warn "old companion still answering on port $PORT; stop it manually, then re-run."
+      exit 1
+    fi
+  else
+    ok "already running and healthy — nothing to do. (UPDATE=1 refreshes code and restarts it.)"
+    log "Open the PWA YouTube tab: https://jon44ai-svg.github.io/out-of-pitch/"
+    exit 0
+  fi
 fi
 if [[ -n "${SKIP_START:-}" ]]; then
   ok "setup complete (SKIP_START set, not starting server)"

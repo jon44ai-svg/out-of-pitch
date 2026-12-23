@@ -13,7 +13,7 @@ import {
 } from "../storage/audioLibrary";
 import {
   downloadYoutubeAudio, fetchYoutubeFormats, formatDuration, formatViews,
-  fetchCapabilities, fetchSuggestions, rankFormats, separateViaCompanion, searchYoutube, type YoutubeSearchResult,
+  fetchCapabilities, fetchSuggestions, isCompanionUnavailable, rankFormats, separateViaCompanion, searchYoutube, type YoutubeSearchResult,
 } from "../youtube/companion";
 import { currentCapabilities } from "../runtime/capabilities";
 import { confirmDialog, createFileButton, createPicker } from "./controls";
@@ -450,6 +450,12 @@ export class App {
       return;
     }
     const source = this.source;
+    // Bug #7: companion mode dead-ended SCNet on Android ("unsupported")
+    // even though SCNet runs both natively in the Termux companion
+    // (onnxruntime) and right here in the browser. If the companion
+    // cannot separate, fall through to the local engine with the reason
+    // shown -- never a dead end for a browser-runnable model.
+    let fallbackNote = "";
     if (this.settings.computeMode === "companion") {
       this.separating = true; this.render();
       try {
@@ -457,7 +463,8 @@ export class App {
         this.renderStatus();
         const modelFile = model.files?.[0]?.name ?? "UVR-MDX-NET-Inst_HQ_3.onnx";
         const stemBlobs = await separateViaCompanion(
-          this.settings.companionUrl, encodeWav(source.pcm, source.sampleRate), modelFile);
+          this.settings.companionUrl, encodeWav(source.pcm, source.sampleRate), modelFile,
+          this.settings.heaviness);
         const stems = [];
         for (const sb of stemBlobs) {
           const decoded = await decodeAudioFile(sb.wav, sb.name, "companion");
@@ -466,10 +473,18 @@ export class App {
         this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, muted: false, detached: false, rendered: null }));
         this.status = `Stems ready from companion: ${stems.map((x) => x.name).join(", ")}.`;
         this.addLog("separation", `companion done ${model.name}`);
+        this.separating = false; this.render();
+        return;
       } catch (err) {
-        this.status = `Companion separation failed: ${err instanceof Error ? err.message : String(err)}`;
-      } finally { this.separating = false; this.render(); }
-      return;
+        const message = err instanceof Error ? err.message : String(err);
+        if (!isCompanionUnavailable(message)) {
+          this.status = `Companion separation failed: ${message}`;
+          this.separating = false; this.render();
+          return;
+        }
+        fallbackNote = `Companion cannot separate here (${message}) Separating on this device instead. `;
+        this.addLog("separation", `companion unavailable, local fallback ${model.name}: ${message}`);
+      } finally { this.separating = false; }
     }
     this.separating = true;
     this.separatingModelId = model.id;
@@ -481,7 +496,7 @@ export class App {
       this.abort = new AbortController();
       // Accurate phases: only claim a first-run ONNX Runtime download
       // when Cache Storage proves it is not already cached.
-      this.status = separationLoadStatus(await ortCacheState(), source.title, model.name);
+      this.status = fallbackNote + separationLoadStatus(await ortCacheState(), source.title, model.name);
       this.render();
       await loadOrt();
       this.status = `Loading cached ${model.name}…`;
@@ -902,6 +917,7 @@ export class App {
       ["Android instructions", `${base}companion/README-ANDROID.txt`, "README-ANDROID.txt"],
       ["iPhone / iPad instructions", `${base}companion/README-IPHONE.txt`, "README-IPHONE.txt"],
       ["Computer (server.mjs)", `${base}companion/server.mjs`, "server.mjs"],
+      ["SCNet companion script (scnet_separate.py)", `${base}companion/scnet_separate.py`, "scnet_separate.py"],
       ["Computer instructions", `${base}companion/README-COMPUTER.txt`, "README-COMPUTER.txt"],
     ];
     const row = el("div", "row");
@@ -1136,7 +1152,7 @@ export class App {
         const mode = createPicker({ ariaLabel: "Compute mode", value: this.settings.computeMode, placeholder: "Compute mode",
           options: [
             { value: "local", label: "This device (browser)", hint: "separation runs locally, no server needed" },
-            { value: "companion", label: "Native companion server (faster)", hint: "app/PWA is only a client; companion does separation + YouTube" },
+            { value: "companion", label: "Native companion server (faster)", hint: "SCNet runs natively in the companion (Android Termux onnxruntime counts); other native models need audio-separator. Falls back to this device if the companion cannot separate" },
           ],
           onChange: async (v) => {
             this.settings.computeMode = v as Settings["computeMode"]; saveSettings(this.settings);
