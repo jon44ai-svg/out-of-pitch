@@ -7,7 +7,10 @@ import {
   saveImportedCsv, saveSettings, setActiveModel, type Settings,
 } from "../storage/modelStore";
 import type { AudioFormatOption, AudioModel, ModelTask, SourceAudio, Stem } from "../types";
-import { hasKnownSize, sizeLabel, totalSizeBytes } from "../types";
+import { hasKnownSize, modelSizeLabel, sizeLabel, totalSizeBytes } from "../types";
+import {
+  AudioLibrary, loadSelectedSongId, saveSelectedSongId, type SavedSong,
+} from "../storage/audioLibrary";
 import { downloadYoutubeAudio, fetchYoutubeFormats, rankFormats } from "../youtube/companion";
 import { currentCapabilities } from "../runtime/capabilities";
 
@@ -43,6 +46,9 @@ export class App {
   private catalog: AudioModel[] = [];
   private readyIds = new Set<string>();
   private view: View = "studio";
+  private audioLibrary = new AudioLibrary();
+  private songs: SavedSong[] = [];
+  private selectedSongId: string | null = loadSelectedSongId();
   private source: SourceAudio | null = null;
   private stems: StemState[] = [];
   private audioCtx: AudioContext | null = null;
@@ -56,7 +62,49 @@ export class App {
 
   async init(): Promise<void> {
     await this.loadCatalog();
+    this.songs = this.audioLibrary.list();
+    // Restore the previously selected song so reloads / model switches
+    // never lose it (bug #1: song was memory-only and unselectable).
+    const saved = this.songs.find((s) => s.id === this.selectedSongId);
+    if (saved) await this.loadSong(saved, { keepStems: false, quiet: true });
     this.render();
+  }
+
+  /** Decode a saved song into the Studio. Selecting a song never touches the model choice. */
+  private async loadSong(song: SavedSong, opts: { keepStems: boolean; quiet?: boolean }): Promise<boolean> {
+    const blob = await this.audioLibrary.load(song.id);
+    if (!blob) {
+      if (!opts.quiet) this.status = `"${song.title}" is in the list but its audio is missing from storage — upload it again.`;
+      return false;
+    }
+    try {
+      this.source = await decodeAudioFile(blob, song.title, song.origin);
+      if (!opts.keepStems) this.stems = [];
+      this.selectedSongId = song.id;
+      saveSelectedSongId(song.id);
+      if (!opts.quiet) {
+        this.status = `Selected "${song.title}" (${this.source.durationSec.toFixed(1)}s). Pick a separation model below — switching models keeps this song.`;
+      }
+      return true;
+    } catch (err) {
+      if (!opts.quiet) this.status = `Could not decode "${song.title}": ${err instanceof Error ? err.message : String(err)}`;
+      return false;
+    }
+  }
+
+  /** Save freshly uploaded/fetched audio to the library and select it. */
+  private async saveAndSelect(blob: Blob, title: string, origin: string): Promise<void> {
+    this.source = await decodeAudioFile(blob, title, origin);
+    this.stems = [];
+    try {
+      const song = await this.audioLibrary.add(blob, title, origin, this.source.durationSec);
+      this.songs = this.audioLibrary.list();
+      this.selectedSongId = song.id;
+      saveSelectedSongId(song.id);
+    } catch (err) {
+      // Quota etc.: song still usable this session, just not re-selectable later.
+      this.status = `Loaded, but could not save to the song library (${err instanceof Error ? err.message : String(err)}). It will not survive a reload.`;
+    }
   }
 
   private async loadCatalog(): Promise<void> {
@@ -92,11 +140,12 @@ export class App {
   private async ensureDownloaded(model: AudioModel): Promise<boolean> {
     if (this.readyIds.has(model.id)) return true;
     if (model.files.length === 0) {
-      this.status = `${model.name}: no verified download in catalog yet (see docs/research/model-catalog.md).`;
+      this.status = `${model.name} (${modelSizeLabel(model)}${model.sizeNote ? ` — ${model.sizeNote}` : ""}): ` +
+        `engine not wired up yet, so there is nothing to download/run here today. Your song stays selected — pick Spleeter or MDX-Net to separate now.`;
       this.render();
       return false;
     }
-    const size = hasKnownSize(model) ? sizeLabel(totalSizeBytes(model)) : "unknown size";
+    const size = modelSizeLabel(model);
     if (this.settings.downloadPolicy === "never") {
       this.status = `Downloads are off in Settings. ${model.name} is ${size}.`;
       this.render();
@@ -154,6 +203,57 @@ export class App {
     const section = el("section", "card");
     section.append(el("h2", "", "Studio — separate, then pitch each stem"));
 
+    // 1) Song selector — separate from the model selector (bug #1).
+    //    Uploaded/fetched songs persist in OPFS and stay selectable across
+    //    model switches, view switches, and reloads.
+    section.append(el("h3", "", "1 · Song"));
+    if (this.songs.length) {
+      const songSelect = el("select");
+      songSelect.setAttribute("aria-label", "Saved songs (already uploaded)");
+      const none = el("option", "", "— select a saved song —");
+      none.value = "";
+      songSelect.append(none);
+      for (const song of this.songs) {
+        const option = el("option", "",
+          `${song.title} — ${sizeLabel(song.sizeBytes)}${song.durationSec ? ` · ${song.durationSec.toFixed(0)}s` : ""} · ${song.origin}`);
+        option.value = song.id;
+        songSelect.append(option);
+      }
+      songSelect.value = this.selectedSongId ?? "";
+      songSelect.onchange = async () => {
+        const song = this.songs.find((s) => s.id === songSelect.value);
+        if (!song) return;
+        if (song.id === this.selectedSongId && this.source) {
+          this.status = `"${song.title}" is already selected.`;
+          this.render();
+          return;
+        }
+        this.status = `Loading "${song.title}"…`;
+        this.renderStatus();
+        await this.loadSong(song, { keepStems: false });
+        this.render();
+      };
+      const songLabel = el("label", "field", `Saved songs — already uploaded (${this.songs.length}${this.audioLibrary.persistent ? ", kept on this device" : ", session-only: no OPFS in this browser"})`);
+      songLabel.append(songSelect);
+      section.append(songLabel);
+      if (this.selectedSongId) {
+        const remove = el("button", "", "Remove selected song from library");
+        remove.onclick = async () => {
+          const song = this.songs.find((s) => s.id === this.selectedSongId);
+          await this.audioLibrary.delete(this.selectedSongId!);
+          this.songs = this.audioLibrary.list();
+          this.selectedSongId = null;
+          this.source = null;
+          this.stems = [];
+          this.status = song ? `Removed "${song.title}" from the saved songs.` : "Song removed.";
+          this.render();
+        };
+        section.append(remove);
+      }
+    } else {
+      section.append(el("p", "meta", "No saved songs yet — upload one below and it will stay here, selectable, even after switching models or reloading."));
+    }
+
     const upload = el("input");
     upload.type = "file";
     upload.accept = "audio/*,.wav,.mp3,.flac,.ogg,.opus,.m4a,.webm";
@@ -163,43 +263,63 @@ export class App {
       this.status = `Decoding ${file.name}…`;
       this.render();
       try {
-        this.source = await decodeAudioFile(file, file.name, `upload · ${sizeLabel(file.size)}`);
-        this.stems = [];
-        this.status = `Loaded ${file.name}: ${this.source.durationSec.toFixed(1)}s, decoded to 44.1 kHz stereo.`;
+        await this.saveAndSelect(file, file.name, `upload · ${sizeLabel(file.size)}`);
+        if (!this.status.startsWith("Loaded, but")) {
+          this.status = `Loaded and saved "${file.name}": ${this.source!.durationSec.toFixed(1)}s, decoded to 44.1 kHz stereo. It is now in Saved songs above.`;
+        }
       } catch (err) {
         this.status = `Could not decode that file: ${err instanceof Error ? err.message : String(err)}`;
       }
       this.render();
     };
-    const uploadLabel = el("label", "field", "Upload music file");
+    const uploadLabel = el("label", "field", "…or upload a new music file");
     uploadLabel.append(upload);
     section.append(uploadLabel);
 
     if (this.source) {
-      section.append(el("p", "meta", `${this.source.title} · ${this.source.origin} · ${this.source.durationSec.toFixed(1)}s @ ${(this.source.sampleRate / 1000).toFixed(1)} kHz`));
+      section.append(el("p", "meta", `Selected song: ${this.source.title} · ${this.source.origin} · ${this.source.durationSec.toFixed(1)}s @ ${(this.source.sampleRate / 1000).toFixed(1)} kHz`));
     }
 
+    // 2) Model selector — switching it must never clear the song/stems.
+    section.append(el("h3", "", "2 · Separation model"));
     const separationModels = this.catalog.filter((m) => m.task === "separation");
     const select = el("select");
+    select.setAttribute("aria-label", "Separation model");
     for (const model of separationModels) {
-      const option = el("option", "", `${model.name} — ${hasKnownSize(model) ? sizeLabel(totalSizeBytes(model)) : "size unknown"}${isRunnable(model.engine) ? "" : " (engine pending)"}${this.readyIds.has(model.id) ? " · downloaded" : ""}`);
+      const option = el("option", "", `${model.name} — ${modelSizeLabel(model)}${isRunnable(model.engine) ? "" : " (engine pending)"}${this.readyIds.has(model.id) ? " · downloaded" : ""}`);
       option.value = model.id;
-      option.disabled = !isRunnable(model.engine);
       select.append(option);
     }
     const active = this.activeModel("separation");
     if (active) select.value = active.id;
+    select.onchange = () => {
+      const model = this.catalog.find((m) => m.id === select.value);
+      if (!model) return;
+      setActiveModel("separation", model.id);
+      this.status = this.source
+        ? `Model: ${model.name} (${modelSizeLabel(model)}). Song kept: "${this.source.title}"${this.stems.length ? " (existing stems kept until you re-separate)" : ""}.`
+        : `Model: ${model.name} (${modelSizeLabel(model)}). Now select or upload a song above.`;
+      this.render();
+    };
     const modelLabel = el("label", "field", "Separation model");
     modelLabel.append(select);
     section.append(modelLabel);
+    const chosen = this.catalog.find((m) => m.id === select.value);
+    if (chosen?.sizeNote) section.append(el("p", "meta", `Size: ${modelSizeLabel(chosen)} — ${chosen.sizeNote}`));
+    if (chosen && !isRunnable(chosen.engine)) {
+      section.append(el("p", "meta",
+        `${chosen.name} is catalogued (${modelSizeLabel(chosen)}) but its engine is not wired up in this PWA yet, so it cannot separate here today. ` +
+        `Your song stays selected above — switch to Spleeter 2-stem or UVR MDX-Net to separate now.`));
+    }
 
     const separate = el("button", "primary", "Separate into stems");
-    separate.disabled = !this.source;
+    separate.disabled = !this.source || !chosen || !isRunnable(chosen.engine);
     separate.onclick = () => void this.runSeparation(select.value);
     const cancel = el("button", "", "Cancel");
     cancel.onclick = () => this.abort?.abort();
     const row = el("div", "row");
     row.append(separate, cancel);
+    if (!this.source) row.append(el("span", "meta", "Select or upload a song first."));
     section.append(row);
 
     if (this.stems.length) section.append(this.stemMixer());
@@ -356,7 +476,7 @@ export class App {
 
     section.append(el("h3", "", "Import model CSV"));
     section.append(el("p", "meta",
-      "Columns: id,name,task,runtime,license,engine,sample_rate,stems,homepage,description,files,notes. " +
+      "Columns: id,name,task,runtime,license,engine,sample_rate,stems,homepage,description,files,notes,size_bytes,size_note. " +
       "Imported rows merge by id. Download policy in Settings decides whether files download automatically, ask first, or never."));
     const csvFile = el("input");
     csvFile.type = "file";
@@ -415,17 +535,21 @@ export class App {
     card.append(el("h4", "", model.name));
     card.append(el("p", "meta",
       `${TASK_LABELS[model.task]} · ${model.runtime}${isRunnable(model.engine) ? " · runnable here" : " · engine pending"} · ` +
-      `${hasKnownSize(model) ? sizeLabel(totalSizeBytes(model)) : "size unknown"} · ${model.license}` +
+      `${modelSizeLabel(model)} · ${model.license}` +
       `${model.sampleRate ? ` · ${(model.sampleRate / 1000).toFixed(1)} kHz` : ""}` +
       `${model.stems?.length ? ` · stems: ${model.stems.join("/")}` : ""}` +
       `${ready ? " · ● downloaded" : ""}${active ? " · ACTIVE" : ""}`));
     if (model.description) card.append(el("p", "", model.description));
+    if (model.sizeNote) card.append(el("p", "meta", `Size: ${modelSizeLabel(model)} — ${model.sizeNote}`));
     if (model.notes) card.append(el("p", "meta", model.notes));
     const row = el("div", "row");
-    if (model.files.length && !ready) {
-      const download = el("button", "", `Download (${hasKnownSize(model) ? sizeLabel(totalSizeBytes(model)) : "size unknown"})`);
+    if (model.files.length && !ready && isRunnable(model.engine)) {
+      const download = el("button", "", `Download (${modelSizeLabel(model)})`);
       download.onclick = () => void this.ensureDownloaded(model);
       row.append(download);
+    }
+    if (model.files.length && !isRunnable(model.engine)) {
+      row.append(el("span", "meta", "Download not offered until its engine lands — size above is for planning."));
     }
     if (ready) {
       const remove = el("button", "", "Delete download");
@@ -441,7 +565,8 @@ export class App {
       const setActive = el("button", "", `Use for ${TASK_LABELS[model.task]}`);
       setActive.onclick = () => {
         setActiveModel(model.task, model.id);
-        this.status = `${model.name} is now the active ${TASK_LABELS[model.task]} model.`;
+        this.status = `${model.name} (${modelSizeLabel(model)}) is now the active ${TASK_LABELS[model.task]} model.` +
+          (this.source ? ` Song kept: "${this.source.title}" — it stays selected in the Studio.` : "");
         this.render();
       };
       row.append(setActive);
@@ -512,11 +637,12 @@ export class App {
             this.status = `Downloading audio… ${sizeLabel(done)}${total ? ` / ${sizeLabel(total)}` : ""}`;
             this.renderStatus();
           });
-          this.source = await decodeAudioFile(blob, title,
+          await this.saveAndSelect(blob, title,
             `YouTube · ${format.codec}/${format.container} · ${format.bitrateKbps} kbps · ${(format.sampleRateHz / 1000).toFixed(1)} kHz · ${sizeLabel(blob.size)}`);
-          this.stems = [];
           this.view = "studio";
-          this.status = `Loaded from YouTube at ${format.bitrateKbps} kbps. Choose a separation model.`;
+          if (!this.status.startsWith("Loaded, but")) {
+            this.status = `Loaded from YouTube at ${format.bitrateKbps} kbps and saved to Saved songs. Choose a separation model.`;
+          }
         } catch (err) {
           this.status = `Download failed: ${err instanceof Error ? err.message : String(err)}`;
         }
@@ -567,7 +693,7 @@ export class App {
     const storage = el("p", "meta", "Storage: checking…");
     void this.store.storageEstimate().then((est) => {
       storage.textContent = est
-        ? `Storage: ${sizeLabel(est.usage)} used of ${sizeLabel(est.quota)} quota (models in OPFS).`
+        ? `Storage: ${sizeLabel(est.usage)} used of ${sizeLabel(est.quota)} quota (models + ${this.songs.length} saved song(s) in OPFS).`
         : "Storage estimate unavailable in this browser.";
     });
     section.append(storage);

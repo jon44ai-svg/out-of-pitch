@@ -2,9 +2,12 @@ import type { AudioModel, ModelFile, ModelTask, RuntimeClass } from "../types";
 
 /**
  * Model catalog CSV format (see public/models.csv):
- * id,name,task,runtime,license,engine,sample_rate,stems,homepage,description,files,notes
+ * id,name,task,runtime,license,engine,sample_rate,stems,homepage,description,files,notes,size_bytes,size_note
  * - stems: pipe-separated (vocals|accompaniment)
  * - files: semicolon-separated entries of name|url|size_bytes|sha256 (size/sha optional)
+ * - size_bytes/size_note: catalogued (approximate) size for models with no
+ *   downloadable files here, so the UI never has to say "size unknown"
+ *   when research knows the size (see docs/research/model-catalog.md)
  * Quoted fields with commas are supported (RFC 4180 subset).
  */
 
@@ -83,6 +86,8 @@ export function parseModelCsv(text: string): CsvImportResult {
       stems: get("stems") ? get("stems").split("|").map((s) => s.trim()).filter(Boolean) : undefined,
       files: parseFiles(get("files")),
       notes: get("notes") || undefined,
+      sizeBytes: Number(get("size_bytes")) > 0 ? Number(get("size_bytes")) : undefined,
+      sizeNote: get("size_note") || undefined,
     });
   });
   return { models, errors };

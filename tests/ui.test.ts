@@ -16,6 +16,19 @@ describe("PWA shell (jsdom)", () => {
     const tabs = [...root.querySelectorAll(".tab")].map((t) => t.textContent);
     expect(tabs).toEqual(["Studio", "Library", "YouTube", "Settings"]);
     expect(root.textContent).toContain("Separate into stems");
+    // Bug #1: separate saved-song selector + model sizes in the model selector.
+    expect(root.textContent).toContain("No saved songs yet");
+    const modelSelect = root.querySelector('select[aria-label="Separation model"]') as HTMLSelectElement;
+    const options = [...modelSelect.options];
+    const htdemucs = options.find((o) => o.textContent?.includes("HTDemucs 4-stem"))!;
+    expect(htdemucs).toBeDefined();
+    expect(htdemucs.disabled).toBe(false);
+    expect(htdemucs.textContent).toContain("~135.0 MiB");
+    expect(options.every((o) => !o.textContent?.includes("size unknown"))).toBe(true);
+    modelSelect.value = htdemucs.value;
+    modelSelect.dispatchEvent(new Event("change"));
+    expect(root.textContent).toContain("engine is not wired up");
+    expect(root.textContent).toContain("No saved songs yet");
 
     const libraryTab = [...root.querySelectorAll(".tab")].find((t) => t.textContent === "Library") as HTMLButtonElement;
     libraryTab.click();

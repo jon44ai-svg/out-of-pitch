@@ -32,6 +32,14 @@ export interface AudioModel {
   stems?: string[];
   files: ModelFile[];
   notes?: string;
+  /**
+   * Catalogued size in bytes for models with no downloadable files here
+   * (companion/catalog-only, or exact file bytes unverified). Shown with a
+   * "~" prefix; `sizeNote` says what the number actually covers. Without
+   * this the UI could only say "size unknown" for e.g. HTDemucs.
+   */
+  sizeBytes?: number;
+  sizeNote?: string;
 }
 
 export function totalSizeBytes(model: AudioModel): number {
@@ -40,6 +48,20 @@ export function totalSizeBytes(model: AudioModel): number {
 
 export function hasKnownSize(model: AudioModel): boolean {
   return model.files.length > 0 && model.files.every((f) => f.sizeBytes > 0);
+}
+
+/**
+ * Size label for UI lists/selectors: exact total when every downloadable
+ * file's bytes are known, else the catalogued approximate size, else the
+ * short size note, else honestly "size unknown".
+ */
+export function modelSizeLabel(model: AudioModel): string {
+  if (hasKnownSize(model)) return sizeLabel(totalSizeBytes(model));
+  if (model.sizeBytes && model.sizeBytes > 0) return `~${sizeLabel(model.sizeBytes)}`;
+  if (model.sizeNote) return model.sizeNote;
+  const known = model.files.reduce((sum, f) => sum + f.sizeBytes, 0);
+  if (known > 0) return `${sizeLabel(known)} + unknown files`;
+  return "size unknown";
 }
 
 /** Human size in MiB (matches the Grayjay fork's labels). */

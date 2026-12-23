@@ -6,11 +6,14 @@ YouTube source, which goes through a small local companion (see below).
 
 **Live:** https://jon44ai-svg.github.io/out-of-pitch/ (GitHub Pages, deployed by Actions on every push to `main`)
 
-## What it does (v0.1)
+## What it does (v0.2)
 
-- **Studio** — upload a music file, pick a separation model, separate into
-  stems, then pitch (−12…+12 st) and gain each stem, play them together,
-  export stem/mix WAVs.
+- **Studio** — pick a song from **Saved songs** (every upload / YouTube fetch
+  is kept in OPFS and stays selectable across model switches and reloads;
+  the song selector is separate from the model selector), or upload a new
+  file; pick a separation model (every catalog model shows its size, exact
+  where verified, `~` where catalogued), separate into stems, then pitch
+  (−12…+12 st) and gain each stem, play them together, export stem/mix WAVs.
 - **Model library** — search/filter the catalog by task, see exact download
   sizes and licenses, download with progress + sha256 verification into OPFS,
   delete, and choose the active model per task (separation, voice conversion,
