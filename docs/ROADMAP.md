@@ -1,7 +1,7 @@
 # out-of-pitch roadmap — Jon's ranking
 
 Ranked by Jon 2026-12-24 00:20 IST (drag-reranked from Quill's proposed
-order; Jon's order is the source of truth). Shipped since the ranking
+order; Jon's order is the source of truth). Speed bundle shipped v0.7.20 (companion-native Spleeter, thread caps, actual-provider logging) after Jon measured ~10 min/song at wasmThreads=1. Shipped since the ranking
 was proposed: **music player** (v0.7.13 — seek, pause/stop, -10s/+10s,
 loop, Original/Stems preview, Songs-tab Preview, Media Session so the
 phone's music player / lock-screen controls stay in sync) and

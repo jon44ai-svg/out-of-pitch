@@ -80,23 +80,75 @@ export function loadOrt(): Promise<OrtModule> {
   return ortPromise;
 }
 
+/**
+ * Speed bundle: which provider ACTUALLY ran. The requested list
+ * ("webgpu,wasm") proved nothing -- Jon's log showed providers=webgpu,wasm
+ * with wasmThreads=1 and ~10 min/song, consistent with silent WASM
+ * fallback. createSession now tries WebGPU alone first and records the
+ * outcome + failure reason; the UI logs and displays it.
+ */
+export interface ProviderInfo {
+  actualProvider: "webgpu" | "wasm";
+  webgpuError?: string;
+  wasmThreads: number;
+}
+
+let lastProviderInfo: ProviderInfo | null = null;
+let providerListener: ((info: ProviderInfo) => void) | null = null;
+
+export function onProviderInfo(listener: ((info: ProviderInfo) => void) | null): void {
+  providerListener = listener;
+}
+export function getLastProviderInfo(): ProviderInfo | null {
+  return lastProviderInfo;
+}
+function recordProvider(info: ProviderInfo): void {
+  lastProviderInfo = info;
+  providerListener?.(info);
+}
+
+/** "WebGPU" / "WASM, 1 thread — companion is faster" for status lines. */
+export function formatProviderLabel(info: ProviderInfo): string {
+  if (info.actualProvider === "webgpu") return "WebGPU";
+  const threads = `${info.wasmThreads} thread${info.wasmThreads === 1 ? "" : "s"}`;
+  return info.wasmThreads === 1
+    ? `WASM, ${threads} — companion is faster`
+    : `WASM, ${threads}`;
+}
+
 export async function createSession(modelBytes: ArrayBuffer): Promise<OrtSession> {
   // Serialized with inference (see runSerialized): creating a WebGPU session
   // while another run is in flight hits the same shared-provider collision.
   return runSerialized(async () => {
     const ort = await loadOrt();
-    const providers = currentCapabilities().providers;
-    try {
-      const session = await ort.InferenceSession.create(modelBytes, {
-        executionProviders: providers,
-        graphOptimizationLevel: "all",
-      });
-      console.info(`[out-of-pitch] ORT providers: ${providers.join(",")}`);
-      return session;
-    } catch {
-      console.warn("[out-of-pitch] WebGPU session failed, falling back to WASM");
-      return ort.InferenceSession.create(modelBytes, { executionProviders: ["wasm"] });
+    const caps = currentCapabilities();
+    const wasmThreads = Math.min(requestedThreads ?? caps.wasmThreads, caps.wasmThreads);
+    if (caps.providers.includes("webgpu")) {
+      try {
+        const session = await ort.InferenceSession.create(modelBytes, {
+          executionProviders: ["webgpu"],
+          graphOptimizationLevel: "all",
+        });
+        recordProvider({ actualProvider: "webgpu", wasmThreads });
+        console.info("[out-of-pitch] ORT actual provider: webgpu");
+        return session;
+      } catch (err) {
+        const webgpuError = err instanceof Error ? err.message : String(err);
+        console.warn(`[out-of-pitch] WebGPU session failed (${webgpuError}), falling back to WASM`);
+        const session = await ort.InferenceSession.create(modelBytes, {
+          executionProviders: ["wasm"],
+          graphOptimizationLevel: "all",
+        });
+        recordProvider({ actualProvider: "wasm", webgpuError, wasmThreads });
+        return session;
+      }
     }
+    const session = await ort.InferenceSession.create(modelBytes, {
+      executionProviders: ["wasm"],
+      graphOptimizationLevel: "all",
+    });
+    recordProvider({ actualProvider: "wasm", wasmThreads });
+    return session;
   });
 }
 

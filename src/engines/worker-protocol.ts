@@ -2,6 +2,7 @@ import type { AudioModel } from "../types";
 import type { PerfMode, PerfModeConfig } from "../runtime/perfConfig";
 import type { Capabilities } from "../runtime/capabilities";
 import type { SegmentCheckpoint } from "../storage/checkpoint";
+import type { ProviderInfo } from "./ort";
 
 /**
  * Wire protocol between the main thread and the separation worker
@@ -75,6 +76,7 @@ export type WorkerPhase = "loading" | "separating";
 export type WorkerEvent =
   | { type: "ready"; capabilities: Capabilities }
   | { type: "phase"; jobId: number; phase: WorkerPhase }
+  | { type: "provider"; jobId: number; info: ProviderInfo }
   | {
       type: "progress"; jobId: number; fraction: number;
       segmentIndex?: number; segmentCount?: number;

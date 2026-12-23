@@ -1,5 +1,5 @@
 import { ENGINE_FACTORIES } from "./registry";
-import { configureOrtThreads } from "./ort";
+import { configureOrtThreads, onProviderInfo } from "./ort";
 import { currentCapabilities } from "../runtime/capabilities";
 import { readModelFileOpfs } from "../storage/modelStore";
 import { perfFor, type SeparationEngine } from "./engine";
@@ -48,6 +48,7 @@ async function runJob(req: Extract<WorkerRequest, { type: "separate" }>): Promis
     const store = req.modelBytes
       ? { readFile: async (_id: string, name: string) => req.modelBytes?.[name] ?? null }
       : { readFile: readModelFileOpfs };
+    onProviderInfo((info) => post({ type: "provider", jobId, info }));
     post({ type: "phase", jobId, phase: "loading" });
     engine = await factory(model, store);
     post({ type: "phase", jobId, phase: "separating" });
@@ -93,6 +94,7 @@ async function runJob(req: Extract<WorkerRequest, { type: "separate" }>): Promis
       post({ type: "error", jobId, message });
     }
   } finally {
+    onProviderInfo(null);
     checkpointWaiter = null;
     await engine?.dispose().catch(() => undefined);
     engine = null;

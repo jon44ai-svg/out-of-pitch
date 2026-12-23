@@ -1,5 +1,15 @@
 # Termux setup changelog — Jon's realme 11 Pro+ (Dimensity 7050)
 Updated on change. Newest first.
+## 2026-12-24 v0.7.20 speed bundle (companion)
+- Companion VERSION 0.7.20: Spleeter 2/4-stem runs natively in the
+  companion (spleeter_separate.py, onnxruntime XNNPACK->CPU + numpy, no
+  torch; models download on first run to ~/.cache/out-of-pitch-companion/
+  models/spleeter-*/). Update: UPDATE=1 zsh ~/companion-termux.zsh
+- Native thread pools capped at 4 (OMP/MKL/OPENBLAS/NUMEXPR env for
+  audio-separator children; SCNet ORT intra-op 8->4, eco 2; Spleeter
+  eco 2 / balanced 4 / max 6) -- Dimensity 7050 A55 drag.
+- No new Termux packages; python-onnxruntime 1.32 providers on device:
+  NNAPI, XNNPACK, CPU (verified by Jon 2026-12-24).
 
 ## 2026-12-24 — roadmap #3a (v0.7.16): HTDemucs quality tier via companion
 - Companion `/separate` is allowlist-only now (htdemucs.yaml + MDX files;

@@ -142,7 +142,9 @@ export interface CompanionCapabilities {
   separationEngine: string | null; hint: string | null;
   /** Bug #7: SCNet runs natively in the companion (onnxruntime, incl.
    *  Android Termux); audioSeparator is the separate torch-based path. */
-  scnet?: boolean; audioSeparator?: boolean;
+  scnet?: boolean; spleeter?: boolean; audioSeparator?: boolean;
+  /** Speed bundle: native thread caps in force on the companion. */
+  threads?: { companion: number; spleeter: Record<string, number> };
   /** Roadmap #3a: quality-tier models + first-run download state. */
   qualityModels?: { file: string; downloaded: boolean; downloadNote: string | null }[];
 }
@@ -158,14 +160,31 @@ export async function fetchCapabilities(companionUrl: string): Promise<Companion
  * mid-separation failure still surfaces as a failure.
  */
 export function isCompanionUnavailable(message: string): boolean {
-  return /not installed|not reachable|onnxruntime is not|needs Python onnxruntime|needs audio-separator|scnet_separate\.py is missing|Companion separation failed \(501\)|Failed to fetch|NetworkError/i
+  return /not installed|not reachable|onnxruntime is not|needs Python onnxruntime|needs audio-separator|scnet_separate\.py is missing|spleeter_separate\.py is missing|Companion separation failed \(501\)|Failed to fetch|NetworkError/i
     .test(message);
+}
+
+/**
+ * What to send as ?model= to the companion. Spleeter sends the catalog
+ * model id: its first file is vocals.fp16.onnx for BOTH 2-stem and
+ * 4-stem (different bytes), so the filename cannot identify the model
+ * (speed bundle: companion-native Spleeter). Other models send their
+ * first file name, as before.
+ */
+export function companionModelParam(model: { id: string; engine?: string; files?: { name: string }[] }): string {
+  if (model.engine === "spleeter") return model.id;
+  return model.files?.[0]?.name ?? "UVR-MDX-NET-Inst_HQ_3.onnx";
+}
+
+export interface CompanionSeparationMeta {
+  engine?: string; provider?: string; threads?: number; heaviness?: string;
+  segments?: number; segmentMsMedian?: number; totalMs?: number;
 }
 
 /** Native companion separation: send WAV, get stem WAVs back. PWA = client only. */
 export async function separateViaCompanion(
   companionUrl: string, wav: Blob, modelFile: string, heaviness = "eco",
-): Promise<{ name: string; wav: Blob }[]> {
+): Promise<{ stems: { name: string; wav: Blob }[]; meta: CompanionSeparationMeta | null }> {
   let res: Response;
   try {
     res = await fetch(
@@ -180,10 +199,13 @@ export async function separateViaCompanion(
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error ?? `Companion separation failed (${res.status}).`);
-  return (data.stems as { name: string; wavBase64: string }[]).map((stem) => {
-    const bytes = Uint8Array.from(atob(stem.wavBase64), (c) => c.charCodeAt(0));
-    return { name: stem.name, wav: new Blob([bytes], { type: "audio/wav" }) };
-  });
+  return {
+    stems: (data.stems as { name: string; wavBase64: string }[]).map((stem) => {
+      const bytes = Uint8Array.from(atob(stem.wavBase64), (c) => c.charCodeAt(0));
+      return { name: stem.name, wav: new Blob([bytes], { type: "audio/wav" }) };
+    }),
+    meta: (data.meta as CompanionSeparationMeta | undefined) ?? null,
+  };
 }
 
 export interface CompanionProbe {

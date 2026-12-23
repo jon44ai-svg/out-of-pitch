@@ -19,7 +19,7 @@ body {
   line-height: 1.45;
 }
 #app { max-width: 960px; width: 100%; margin: 0 auto; padding: 16px; }
-img, input, textarea, select, table { max-width: 100%; }
+img, input, textarea, table { max-width: 100%; }
 .app-header { display: flex; flex-wrap: wrap; align-items: center; column-gap: 12px; }
 .app-header h1 { margin: 8px 0 0; font-size: 1.9rem; letter-spacing: -0.02em; flex: 1 1 auto; }
 .install-btn { margin-top: 8px; padding: 8px 14px; min-height: 40px; border-radius: 999px; font-size: 0.95rem; white-space: nowrap; }
@@ -45,8 +45,8 @@ img, input, textarea, select, table { max-width: 100%; }
   border-radius: 16px; padding: 20px;
 }
 .field { display: block; margin: 14px 0; font-weight: 600; }
-.field input, .field select { display: block; margin-top: 6px; width: 100%; }
-input, select, textarea {
+.field input { display: block; margin-top: 6px; width: 100%; }
+input, textarea {
   background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
   border-radius: 10px; padding: 10px 12px; font-size: 1rem; min-height: 44px;
 }
@@ -72,7 +72,7 @@ a { color: var(--accent); align-self: center; }
 .stem-row strong { min-width: 130px; text-transform: capitalize; }
 .stem-row input[type="range"] { flex: 1; min-width: 120px; padding: 0; }
 .pitch-label { min-width: 52px; font-variant-numeric: tabular-nums; }
-.formats-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.formats-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
 table.formats { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 0.95rem; }
 table.formats td button { white-space: nowrap; padding: 8px 12px; }
 table.formats th, table.formats td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); white-space: nowrap; }
@@ -162,7 +162,7 @@ input[type="range"]::-moz-range-thumb {
   background: var(--surface-2); border: 1px solid var(--border);
   border-radius: 12px; padding: 10px;
 }
-.yt-thumb { width: 120px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 8px; flex: none; }
+.yt-thumb { -webkit-touch-callout: none; user-select: none; -webkit-user-drag: none; width: 120px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 8px; flex: none; }
 .yt-result-body { display: grid; gap: 6px; min-width: 0; }
 .yt-result-title { font-weight: 600; overflow-wrap: anywhere; }
 .yt-result-body button { justify-self: start; }
@@ -267,3 +267,27 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 .project-save h4 { margin: 0 0 4px; }
 .row input[type="text"] { flex: 1 1 160px; min-width: 0; }
 .projects { margin-top: 20px; border-top: 1px solid var(--border); padding-top: 12px; }
+
+/* Native-UI audit leftovers (2026-12-24): no stock browser chrome. */
+html, body { overscroll-behavior-y: none; }
+::placeholder { color: var(--muted); opacity: 1; }
+input[type="search"]::-webkit-search-cancel-button,
+input[type="search"]::-webkit-search-decoration { -webkit-appearance: none; appearance: none; display: none; }
+input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+textarea { resize: vertical; }
+input[type="color"] {
+  -webkit-appearance: none; appearance: none;
+  width: 56px; height: 44px; padding: 4px; cursor: pointer;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
+}
+input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
+input[type="color"]::-webkit-color-swatch { border: 1px solid var(--border); border-radius: 7px; }
+input[type="color"]::-moz-color-swatch { border: 1px solid var(--border); border-radius: 7px; }
+.picker-list, .formats-wrap { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+.picker-list::-webkit-scrollbar, .formats-wrap::-webkit-scrollbar { width: 8px; height: 8px; }
+.picker-list::-webkit-scrollbar-thumb, .formats-wrap::-webkit-scrollbar-thumb {
+  background: var(--border); border-radius: 999px;
+}
+.picker-list::-webkit-scrollbar-track, .formats-wrap::-webkit-scrollbar-track { background: transparent; }

@@ -17,8 +17,10 @@ Usage (spawned by companion/server.mjs; run by hand the same way):
   python3 scnet_separate.py --selftest   # numpy-only pack/unpack check
 """
 import argparse
+import json
 import os
 import sys
+import time
 import wave
 
 import numpy as np
@@ -223,15 +225,26 @@ def main(argv=None):
               "pkg install python-onnxruntime python-numpy. Computer: pip install onnxruntime numpy.",
               file=sys.stderr)
         return 3
+    # Speed bundle: cap threads at 4 (was cpu_count=8 on Jon's Dimensity
+    # 7050, dragging 6 slow A55s into every op); eco uses 2.
+    threads = 2 if args.heaviness == "eco" else 4
     options = ort.SessionOptions()
-    options.intra_op_num_threads = os.cpu_count() or 4
+    options.intra_op_num_threads = threads
+    options.inter_op_num_threads = 1
     session = ort.InferenceSession(args.model, options, providers=["CPUExecutionProvider"])
     input_name = session.get_inputs()[0].name
+    print(f"scnet provider=CPU threads={threads} heaviness={args.heaviness}", flush=True)
     pcm = read_wav(args.input)
+    started = time.perf_counter()
     stems = separate(pcm, lambda spec: session.run(None, {input_name: spec})[0], args.heaviness)
     os.makedirs(args.output_dir, exist_ok=True)
     for name in STEMS:
         write_wav(os.path.join(args.output_dir, f"{name}.wav"), stems[name])
+    print("meta " + json.dumps({
+        "engine": "scnet-companion", "provider": "CPU", "threads": threads,
+        "heaviness": args.heaviness,
+        "totalMs": round((time.perf_counter() - started) * 1000),
+    }), flush=True)
     print("stems: " + ",".join(STEMS), flush=True)
     return 0
 

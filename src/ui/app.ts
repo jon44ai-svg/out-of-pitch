@@ -14,7 +14,7 @@ import {
 } from "../storage/audioLibrary";
 import {
   downloadYoutubeAudio, fetchYoutubeFormats, formatDuration, formatViews,
-  decideDiscovery, discoverCompanion, fetchCapabilities, fetchSuggestions, isCompanionUnavailable, rankFormats, separateViaCompanion, searchYoutube, type CompanionProbe, type YoutubeSearchResult,
+  companionModelParam, decideDiscovery, discoverCompanion, fetchCapabilities, fetchSuggestions, isCompanionUnavailable, rankFormats, separateViaCompanion, searchYoutube, type CompanionProbe, type YoutubeSearchResult,
 } from "../youtube/companion";
 import { currentCapabilities } from "../runtime/capabilities";
 import {
@@ -23,7 +23,7 @@ import {
 } from "../runtime/selfUpdate";
 import { confirmDialog, createFileButton, createPicker } from "./controls";
 import { APP_VERSION } from "../version";
-import { configureOrtThreads, ortCacheState } from "../engines/ort";
+import { configureOrtThreads, formatProviderLabel, onProviderInfo, ortCacheState, type ProviderInfo } from "../engines/ort";
 import { SegmentEtaEstimator, separationLoadStatus, startProgressHeartbeat } from "./separationStatus";
 import {
   DEFAULT_PERF_CONFIG, PERF_FIELDS, clampPerfValue, loadPerfConfig,
@@ -820,10 +820,9 @@ export class App {
           ? `${model.name} needs the companion (it cannot run on this device) — separating there…`
           : `Separating on native companion (${model.name})… phone is only the client`);
         this.renderStatus();
-        const modelFile = model.files?.[0]?.name ?? "UVR-MDX-NET-Inst_HQ_3.onnx";
-        const stemBlobs = await separateViaCompanion(
-          this.settings.companionUrl, encodeWav(source.pcm, source.sampleRate), modelFile,
-          this.settings.heaviness);
+        const { stems: stemBlobs, meta } = await separateViaCompanion(
+          this.settings.companionUrl, encodeWav(source.pcm, source.sampleRate),
+          companionModelParam(model), this.settings.heaviness);
         const stems = [];
         for (const sb of stemBlobs) {
           const decoded = await decodeAudioFile(sb.wav, sb.name, "companion");
@@ -834,8 +833,11 @@ export class App {
         this.currentProjectId = null;
         this.projectNameDraft = null;
         if (this.player.state !== "playing") void this.player.setMode("stems");
-        this.status = `Stems ready from companion: ${stems.map((x) => x.name).join(", ")}.`;
-        this.addLog("separation", `companion done ${model.name}`);
+        this.status = `Stems ready from companion: ${stems.map((x) => x.name).join(", ")}` +
+          (meta?.provider ? ` (${meta.provider}, ${meta.threads} threads` +
+            (meta.segmentMsMedian ? `, ${meta.segmentMsMedian}ms/segment` : "") + ")" : "") + ".";
+        this.addLog("separation", `companion done ${model.name}` +
+          (meta ? ` meta=${JSON.stringify(meta)}` : ""));
         await clearCheckpoint(); this.checkpoint = null;
         this.endHeartbeat();
         this.separating = false; this.render();
@@ -852,7 +854,9 @@ export class App {
           this.separating = false; this.render();
           return;
         }
-        if (!isCompanionUnavailable(message)) {
+        // Speed bundle: Spleeter always has a local engine, so a companion
+        // Spleeter failure falls back with the reason shown, never dead-ends.
+        if (!isCompanionUnavailable(message) && model.engine !== "spleeter") {
           this.endHeartbeat();
           this.status = `Companion separation failed: ${message}`;
           this.separating = false; this.render();
@@ -881,6 +885,27 @@ export class App {
       const runHeaviness = opts.resume?.heaviness ?? this.settings.heaviness;
       const perf = opts.resume?.perf ?? this.perfConfig[runHeaviness];
       const effectiveThreads = configureOrtThreads(perf.threads);
+      // Speed bundle: actual provider (WebGPU vs silent WASM fallback),
+      // logged once and shown in the status label. Worker reports via
+      // onProvider; main-thread fallback via the ort listener below.
+      let providerNote = "";
+      let providerLogged = "";
+      const noteProvider = (info: ProviderInfo) => {
+        providerNote = ` on this device (${formatProviderLabel(info)})`;
+        const key = `${info.actualProvider}:${info.webgpuError ?? ""}`;
+        if (key !== providerLogged) {
+          providerLogged = key;
+          this.addLog("separation",
+            `actualProvider=${info.actualProvider} wasmThreads=${info.wasmThreads}` +
+            (info.webgpuError ? ` webgpuError="${info.webgpuError.slice(0, 200)}"` : ""));
+        }
+        if (this.separating) {
+          this.progress.label = fallbackNote +
+            `Separating${providerNote} — "${source.title}" with ${model.name} (${runHeaviness})…`;
+          this.renderStatus();
+        }
+      };
+      onProviderInfo(noteProvider);
       // Roadmap #1: separation runs in a Web Worker so the UI/player stay
       // responsive; in-process fallback only if the worker can't start,
       // with the reason shown (never a silent downgrade).
@@ -903,7 +928,7 @@ export class App {
         : undefined;
       if (!opts.resume) { await clearCheckpoint(); this.checkpoint = null; }
       this.progress.label = fallbackNote +
-        `Separating "${source.title}" with ${model.name} (${runHeaviness})${transportNote}…`;
+        `Separating${providerNote || " on this device"} — "${source.title}" with ${model.name} (${runHeaviness})${transportNote}…`;
       // Bug #8: do not reset separationStartedAt here — the displayed
       // elapsed used to jump back to 0 after the loading phase. The
       // ETA estimator gets its own engine-phase baseline instead
@@ -915,6 +940,10 @@ export class App {
         `${opts.resume ? "resume" : "start"} ${model.name} heaviness=${runHeaviness} ` +
         `perf=${JSON.stringify(perf)} threads=${effectiveThreads} song="${source.title}"`);
       const songId = this.selectedSongId ?? `unsaved:${source.title}:${source.durationSec}`;
+      // Per-segment timing for the done log line (median segment ms).
+      const segmentTimes: number[] = [];
+      let lastSegmentAt = performance.now();
+      let lastSegmentIndex = opts.resume?.segmentIndex ?? 0;
       const stems = await engine.separate(source.pcm, source.sampleRate, (fraction, detail) => {
         this.progress.fraction = fraction;
         if (detail) {
@@ -922,15 +951,22 @@ export class App {
           this.progress.segmentCount = detail.segmentCount;
           this.etaEstimator.observe(detail.segmentIndex, detail.segmentCount,
             (performance.now() - this.engineStartedAt) / 1000);
+          if (detail.segmentIndex > lastSegmentIndex) {
+            const now = performance.now();
+            segmentTimes.push((now - lastSegmentAt) / (detail.segmentIndex - lastSegmentIndex));
+            lastSegmentAt = now;
+            lastSegmentIndex = detail.segmentIndex;
+          }
         }
       }, this.abort.signal, {
         heaviness: runHeaviness, perf, resumeSegments,
         onPhase: (phase) => {
           this.progress.label = fallbackNote + (phase === "loading"
             ? `Loading ${model.name}${transportNote}…`
-            : `Separating "${source.title}" with ${model.name} (${runHeaviness})${transportNote}…`);
+            : `Separating${providerNote || " on this device"} — "${source.title}" with ${model.name} (${runHeaviness})${transportNote}…`);
           this.renderStatus();
         },
+        onProvider: noteProvider,
         onCheckpoint: async (segment) => {
           await saveSegmentCheckpoint(segment);
           this.checkpoint = {
@@ -943,7 +979,11 @@ export class App {
           saveCheckpointMeta(this.checkpoint);
         },
       });
-      this.addLog("separation", `done ${model.name} in ${((performance.now() - this.engineStartedAt) / 1000).toFixed(1)}s engine, ${((performance.now() - this.separationStartedAt) / 1000).toFixed(1)}s total`);
+      const medianSegmentMs = segmentTimes.length
+        ? Math.round([...segmentTimes].sort((a, b) => a - b)[Math.floor(segmentTimes.length / 2)])
+        : null;
+      this.addLog("separation", `done ${model.name} in ${((performance.now() - this.engineStartedAt) / 1000).toFixed(1)}s engine, ${((performance.now() - this.separationStartedAt) / 1000).toFixed(1)}s total` +
+        (medianSegmentMs !== null ? ` segmentMsMedian=${medianSegmentMs}` : ""));
       await clearCheckpoint(); this.checkpoint = null;
       this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, muted: false, detached: false, rendered: null }));
         this.stemsModel = { id: model.id, name: model.name };
@@ -962,6 +1002,7 @@ export class App {
           ? "Separation failed: another inference was still running. Wait a few seconds and tap Separate again."
           : `Separation failed: ${message}`;
     } finally {
+      onProviderInfo(null);
       this.endHeartbeat();
       // Clear on success (above) and cancel; keep on failure so Resume works.
       if (cancelled) { await clearCheckpoint(); this.checkpoint = null; }

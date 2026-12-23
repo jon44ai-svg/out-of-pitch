@@ -153,8 +153,30 @@ function streamYtDlpDownload(res, videoUrl, formatId) {
   res.on("close", () => child.kill());
 }
 
-async function run(cmd, args) {
-  return execFileAsync(cmd, args, { maxBuffer: 64 * 1024 * 1024, timeout: 30 * 60_000 });
+/**
+ * Speed bundle (v0.7.20): cap native thread pools at 4. Jon's Dimensity
+ * 7050 is 2x Cortex-A78 + 6x A55; torch/ORT defaulting to 8 threads drags
+ * the A55s into every op (measured torch.get_num_threads()=8). 4 is the
+ * sweet spot; Spleeter max heaviness uses 6 in its own script.
+ */
+export const COMPANION_THREADS = 4;
+export function companionThreadEnv(env = process.env) {
+  const threads = String(COMPANION_THREADS);
+  return {
+    ...env,
+    OMP_NUM_THREADS: threads,
+    MKL_NUM_THREADS: threads,
+    OPENBLAS_NUM_THREADS: threads,
+    NUMEXPR_NUM_THREADS: threads,
+    VECLIB_MAXIMUM_THREADS: threads,
+  };
+}
+
+async function run(cmd, args, options = {}) {
+  return execFileAsync(cmd, args, {
+    maxBuffer: 64 * 1024 * 1024, timeout: 30 * 60_000,
+    env: companionThreadEnv(), ...options,
+  });
 }
 
 async function which(cmd) {
@@ -180,6 +202,43 @@ export const SCNET_MODELS = {
   },
 };
 export const isScnetModelFile = (name) => Object.hasOwn(SCNET_MODELS, name ?? "");
+
+/**
+ * Speed bundle (v0.7.20): Spleeter runs natively in the companion via
+ * spleeter_separate.py (onnxruntime XNNPACK/CPU + numpy, no torch).
+ * Before this, Spleeter had no companion route: the PWA sent
+ * vocals.fp16.onnx, got 501, and fell back to 1-thread WASM (~10 min
+ * per song on Jon's phone). The PWA now sends the catalog model id --
+ * the bare filename is ambiguous (2-stem and 4-stem vocals differ).
+ * Files download on first run into models/<model-id>/ (the same stem
+ * filename exists in both models with different bytes).
+ */
+export const SPLEETER_MODELS = {
+  "spleeter-2stems-fp16": {
+    stems: ["vocals", "accompaniment"],
+    files: [
+      { name: "vocals.fp16.onnx", sizeBytes: 19681017,
+        url: "https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems-fp16/resolve/main/vocals.fp16.onnx",
+        sha256: "24cef84aedcd1fe87c0b743ef3370ad34dc1fabf6c9014d6128a75a538c7b668" },
+      { name: "accompaniment.fp16.onnx", sizeBytes: 19681024,
+        url: "https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems-fp16/resolve/main/accompaniment.fp16.onnx",
+        sha256: "d14cea55793cc531a5875f5f4da08207d1c5ab9292e8e0099a104eecb014fcc0" },
+    ],
+  },
+  "spleeter-4stems-fp16": {
+    stems: ["vocals", "drums", "bass", "other"],
+    // Per-file exact bytes/sha256 unverified in the catalog; size is
+    // checked only when known, sha only when pinned (2-stem above).
+    files: ["vocals", "drums", "bass", "other"].map((stem) => ({
+      name: `${stem}.fp16.onnx`,
+      url: `https://huggingface.co/Best-Practice/spleeter-4stems-onnx/resolve/main/${stem}.fp16.onnx`,
+    })),
+  },
+};
+export const isSpleeterModelId = (name) => Object.hasOwn(SPLEETER_MODELS, name ?? "");
+/** Spleeter companion threads by heaviness (eco 2 / balanced 4 / max 6). */
+export const SPLEETER_THREADS = { eco: 2, balanced: 4, max: 6 };
+export const spleeterThreads = (heaviness) => SPLEETER_THREADS[heaviness] ?? SPLEETER_THREADS.balanced;
 
 /**
  * Roadmap #3a (quality tier): audio-separator models the companion will
@@ -350,48 +409,52 @@ async function makeWorkDir() {
   return mkdtemp(join(base, "oop-sep-"));
 }
 
-async function ensureScnetModel(modelFile) {
-  const { url, sha256 } = SCNET_MODELS[modelFile];
-  const dir = companionModelDir();
+/**
+ * Download+cache one companion model file, verifying sha256/size when
+ * pinned. Node fetch first; curl as fallback (proxy envs, flaky
+ * networks -- curl retries/resumes better).
+ */
+async function ensureModelFile(dir, { name, url, sha256, sizeBytes }) {
   await mkdir(dir, { recursive: true });
-  const path = join(dir, modelFile);
+  const path = join(dir, name);
   const digest = (buf) => createHash("sha256").update(buf).digest("hex");
+  const valid = (buf) => buf.length > 0 &&
+    (!sizeBytes || buf.length === sizeBytes) &&
+    (!sha256 || digest(buf) === sha256);
   try {
-    if (digest(await readFile(path)) === sha256) return path;
+    if (valid(await readFile(path))) return path;
   } catch { /* not downloaded yet */ }
-  // First run downloads the model (12-45 MB). Node fetch first; curl as
-  // fallback (proxy envs, flaky networks -- curl retries/resumes better).
   let bytes = null;
   let fetchError = "";
   try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(180_000) });
+    const response = await fetch(url, { signal: AbortSignal.timeout(300_000) });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     bytes = Buffer.from(await response.arrayBuffer());
   } catch (err) {
     fetchError = String(err.message || err);
   }
-  if (!bytes || digest(bytes) !== sha256) {
+  if (!bytes || !valid(bytes)) {
     try {
       await run("curl", ["-fL", "--retry", "3", "--retry-all-errors", "-o", `${path}.part`, url]);
       bytes = await readFile(`${path}.part`);
     } catch (err) {
-      throw new Error(`Downloading ${modelFile} failed (${fetchError || "sha256 mismatch"}; ` +
+      throw new Error(`Downloading ${name} failed (${fetchError || "size/sha256 mismatch"}; ` +
         `curl fallback: ${String(err.stderr || err.message).slice(-200)}). ` +
         `Check the companion's network and tap Separate again -- the download is cached once it succeeds.`);
     }
   }
-  if (digest(bytes) !== sha256) throw new Error(`Downloaded ${modelFile} failed its sha256 check; not using it.`);
+  if (!valid(bytes)) throw new Error(`Downloaded ${name} failed its size/sha256 check; not using it.`);
   await writeFile(`${path}.part`, bytes);
   await rename(`${path}.part`, path);
   return path;
 }
 
-async function findScnetScript() {
+async function findCompanionScript(fileName) {
   const here = dirname(fileURLToPath(import.meta.url));
   const candidates = [
-    join(here, "scnet_separate.py"),
-    join(here, "..", "companion", "scnet_separate.py"),
-    join(here, "..", "public", "companion", "scnet_separate.py"),
+    join(here, fileName),
+    join(here, "..", "companion", fileName),
+    join(here, "..", "public", "companion", fileName),
   ];
   for (const candidate of candidates) {
     try { await access(candidate, constants.R_OK); return candidate; } catch { /* next */ }
@@ -399,37 +462,89 @@ async function findScnetScript() {
   return null;
 }
 
-/** Native SCNet separation; returns [{name, wavBase64}] in stem order. */
-async function runScnetSeparation(modelFile, wavBuffer, heaviness) {
-  const script = await findScnetScript();
+/** Parse the trailing `meta {json}` line a separation script prints. */
+export function parseScriptMeta(stdout) {
+  const line = String(stdout ?? "").split("\n").reverse()
+    .find((l) => l.startsWith("meta "));
+  if (!line) return null;
+  try { return JSON.parse(line.slice(5)); } catch { return null; }
+}
+
+async function nativePythonOr501(scriptName, hint) {
+  const script = await findCompanionScript(scriptName);
   if (!script) {
-    const err = new Error("scnet_separate.py is missing next to the companion server. " +
+    const err = new Error(`${scriptName} is missing next to the companion server. ` +
       "Update the companion (phone: UPDATE=1 zsh ~/companion-termux.zsh).");
     err.status = 501;
     throw err;
   }
   const python = await findScnetPython();
   if (!python) {
-    const err = new Error(SCNET_INSTALL_HINT);
+    const err = new Error(hint);
     err.status = 501;
     throw err;
   }
-  const modelPath = await ensureScnetModel(modelFile);
+  return { script, python };
+}
+
+async function readStems(dir, names) {
+  const stems = [];
+  for (const name of names) {
+    stems.push({ name, wavBase64: (await readFile(join(dir, `${name}.wav`))).toString("base64") });
+  }
+  return stems;
+}
+
+/** Native SCNet separation; returns {stems, meta} in stem order. */
+async function runScnetSeparation(modelFile, wavBuffer, heaviness) {
+  const { script, python } = await nativePythonOr501("scnet_separate.py", SCNET_INSTALL_HINT);
+  const modelPath = await ensureModelFile(companionModelDir(),
+    { name: modelFile, ...SCNET_MODELS[modelFile] });
   const dir = await makeWorkDir();
   try {
     await writeFile(join(dir, "input.wav"), wavBuffer);
+    let stdout;
     try {
-      await run(python, [script, "--model", modelPath, "--input", join(dir, "input.wav"),
-        "--output-dir", dir, "--heaviness", heaviness]);
+      ({ stdout } = await run(python, [script, "--model", modelPath,
+        "--input", join(dir, "input.wav"), "--output-dir", dir, "--heaviness", heaviness]));
     } catch (err) {
       const detail = String(err.stderr || err.message).slice(-600);
       throw new Error(`Native SCNet separation failed: ${detail}`);
     }
-    const stems = [];
-    for (const name of ["drums", "bass", "other", "vocals"]) {
-      stems.push({ name, wavBase64: (await readFile(join(dir, `${name}.wav`))).toString("base64") });
+    return { stems: await readStems(dir, ["drums", "bass", "other", "vocals"]),
+             meta: parseScriptMeta(stdout) };
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+const SPLEETER_INSTALL_HINT =
+  "Spleeter companion separation needs Python onnxruntime+numpy: Android/Termux " +
+  "`pkg install python-onnxruntime python-numpy` (then restart the companion); " +
+  "computer `pip install onnxruntime numpy`. Or switch Settings > Where separation " +
+  "runs back to This device -- Spleeter also runs in the browser (slower).";
+
+/** Native Spleeter separation (speed bundle); returns {stems, meta}. */
+async function runSpleeterSeparation(modelId, wavBuffer, heaviness) {
+  const spec = SPLEETER_MODELS[modelId];
+  const { script, python } = await nativePythonOr501("spleeter_separate.py", SPLEETER_INSTALL_HINT);
+  const modelDir = join(companionModelDir(), modelId);
+  for (const file of spec.files) await ensureModelFile(modelDir, file);
+  const dir = await makeWorkDir();
+  try {
+    await writeFile(join(dir, "input.wav"), wavBuffer);
+    let stdout;
+    try {
+      ({ stdout } = await run(python, [script, "--model-dir", modelDir,
+        "--stems", spec.stems.join(","), "--input", join(dir, "input.wav"),
+        "--output-dir", dir, "--heaviness", heaviness]));
+    } catch (err) {
+      const detail = String(err.stderr || err.message).slice(-600);
+      throw new Error(`Native Spleeter separation failed: ${detail}`);
     }
-    return stems;
+    console.log(`spleeter ${modelId} heaviness=${heaviness} ` +
+      `threads=${spleeterThreads(heaviness)} meta=${JSON.stringify(parseScriptMeta(stdout))}`);
+    return { stems: await readStems(dir, spec.stems), meta: parseScriptMeta(stdout) };
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -462,6 +577,7 @@ const server = createServer(async (req, res) => {
         await Promise.all([findAudioSeparator(), findScnetPython(), qualityModelsStatus()]);
       const engines = [
         scnetPython && "SCNet 4-stem (onnxruntime, native)",
+        scnetPython && "Spleeter 2/4-stem (onnxruntime XNNPACK/CPU, native)",
         sep && "audio-separator (native)",
       ].filter(Boolean);
       return json(res, 200, {
@@ -469,7 +585,10 @@ const server = createServer(async (req, res) => {
         separation: engines.length > 0,
         separationEngine: engines.join(" + ") || null,
         scnet: !!scnetPython,
+        spleeter: !!scnetPython,
         audioSeparator: !!sep,
+        // Speed bundle: native thread caps actually in force.
+        threads: { companion: COMPANION_THREADS, spleeter: SPLEETER_THREADS },
         qualityModels,
         hint: engines.length ? null : SCNET_INSTALL_HINT,
       });
@@ -487,16 +606,24 @@ const server = createServer(async (req, res) => {
       const wav = Buffer.concat(chunks);
       if (isScnetModelFile(model)) {
         try {
-          return json(res, 200, { stems: await runScnetSeparation(model, wav, heaviness) });
+          return json(res, 200, await runScnetSeparation(model, wav, heaviness));
         } catch (err) {
           return json(res, err.status || 500, { error: String(err.message || err) });
         }
       }
-      // Spleeter fp16 files are browser-engine models; audio-separator
-      // rejects them ("not found in supported model files"). 501 makes
-      // the PWA fall back to its local engine instead of dead-ending.
+      // Speed bundle: Spleeter by catalog model id, native onnxruntime.
+      if (isSpleeterModelId(model)) {
+        try {
+          return json(res, 200, await runSpleeterSeparation(model, wav, heaviness));
+        } catch (err) {
+          return json(res, err.status || 500, { error: String(err.message || err) });
+        }
+      }
+      // Bare Spleeter stem filenames are ambiguous (2-stem vs 4-stem
+      // vocals are different files) and audio-separator rejects them.
+      // 501 makes an old PWA fall back locally instead of dead-ending.
       if (/^(vocals|accompaniment|drums|bass|piano|other)\.fp16\.onnx$/.test(model)) {
-        return json(res, 501, { error: `Companion separation failed (501): ${model} is a browser model, not supported by audio-separator` });
+        return json(res, 501, { error: `Companion separation failed (501): ${model} does not say which Spleeter model -- update the app/companion (phone: UPDATE=1 zsh ~/companion-termux.zsh)` });
       }
       // Allowlist only (#3a): an unknown filename must not trigger an
       // arbitrary model download. 501 lets the PWA fall back locally

@@ -198,6 +198,9 @@ class WorkerSeparationEngine implements SeparationEngine {
             case "phase":
               options?.onPhase?.(msg.phase);
               break;
+            case "provider":
+              options?.onProvider?.(msg.info);
+              break;
             case "progress":
               onProgress(msg.fraction, msg.segmentIndex !== undefined && msg.segmentCount !== undefined
                 ? { segmentIndex: msg.segmentIndex, segmentCount: msg.segmentCount }

@@ -3,6 +3,7 @@ import type { ModelStore } from "../storage/modelStore";
 import type { PerfMode, PerfModeConfig } from "../runtime/perfConfig";
 import { DEFAULT_PERF_CONFIG } from "../runtime/perfConfig";
 import type { SegmentCheckpoint } from "../storage/checkpoint";
+import type { ProviderInfo } from "./ort";
 
 /** Separation engine contract. New models implement this; UI never knows internals. */
 export interface SeparateOptions {
@@ -16,6 +17,8 @@ export interface SeparateOptions {
   /** Worker transport phase ("loading" model / "separating"); main-thread
    *  engines never call it. */
   onPhase?: (phase: "loading" | "separating") => void;
+  /** Actual ORT provider once a session exists (speed bundle). */
+  onProvider?: (info: ProviderInfo) => void;
 }
 
 export interface ProgressDetail {
