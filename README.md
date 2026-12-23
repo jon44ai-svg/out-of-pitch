@@ -49,6 +49,15 @@ outside code **only for YouTube**, via `companion/server.mjs` on localhost.
 npm run companion   # http://localhost:8787, needs yt-dlp on PATH (v1)
 ```
 
+On the phone (Termux), use the step-by-step zsh script instead — it installs
+uv + yt-dlp (via uv), downloads the code, and starts the companion; every
+step is cached/idempotent and network steps retry/resume, so re-running after
+a drop or restart continues where it left off:
+
+```bash
+zsh companion/termux.zsh          # UPDATE=1 to refresh code + yt-dlp
+```
+
 v1 lists/downloads formats via yt-dlp behind the API the Grayjay-plugin host
 will expose; v2 fetches Grayjay's `YoutubeScript.js` at runtime (AGPL — never
 vendored) and runs it with bridge shims. Design + evidence:
