@@ -9,6 +9,9 @@ YouTube source, which goes through a small local companion (see below).
 **Android APK:** every version is auto-released to
 [GitHub Releases](https://github.com/jon44ai-svg/out-of-pitch/releases) as
 `out-of-pitch-v<version>.apk` by the Android CI workflow.
+From v0.7.16 every APK is signed with one stable keystore, so updates
+install in place (uninstall any pre-v0.7.16 APK once first). Signing
+tradeoff + cert fingerprint: [android/signing/README.md](android/signing/README.md).
 
 ## What it does (v0.4.2)
 

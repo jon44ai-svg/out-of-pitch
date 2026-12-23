@@ -143,6 +143,8 @@ export interface CompanionCapabilities {
   /** Bug #7: SCNet runs natively in the companion (onnxruntime, incl.
    *  Android Termux); audioSeparator is the separate torch-based path. */
   scnet?: boolean; audioSeparator?: boolean;
+  /** Roadmap #3a: quality-tier models + first-run download state. */
+  qualityModels?: { file: string; downloaded: boolean; downloadNote: string | null }[];
 }
 
 export async function fetchCapabilities(companionUrl: string): Promise<CompanionCapabilities> {
@@ -182,4 +184,65 @@ export async function separateViaCompanion(
     const bytes = Uint8Array.from(atob(stem.wavBase64), (c) => c.charCodeAt(0));
     return { name: stem.name, wav: new Blob([bytes], { type: "audio/wav" }) };
   });
+}
+
+export interface CompanionProbe {
+  reachable: boolean;
+  version?: string;
+}
+
+/**
+ * Short-timeout /health probe for start-up auto-detection. Never throws:
+ * unreachable (companion off, cleartext blocked, wrong URL) is a normal
+ * answer, not an error. Requires the companion's own {ok:true} body so
+ * some other localhost server cannot impersonate it.
+ */
+export async function probeCompanion(
+  companionUrl: string,
+  timeoutMs = 1500,
+  fetchImpl: typeof fetch = fetch,
+): Promise<CompanionProbe> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetchImpl(
+      `${companionUrl.replace(/\/$/, "")}/health`, { signal: controller.signal });
+    if (!response.ok) return { reachable: false };
+    const body = await response.json().catch(() => null) as
+      { ok?: boolean; version?: string } | null;
+    if (!body?.ok) return { reachable: false };
+    return { reachable: true, version: body.version };
+  } catch {
+    return { reachable: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface ComputeModeDecision {
+  mode: "local" | "companion";
+  switched: boolean;
+  reason: string;
+}
+
+/**
+ * Auto-detect rule: a reachable companion becomes the compute mode only
+ * when the user has not explicitly chosen one. Explicit local is never
+ * overridden; unreachable changes nothing.
+ */
+export function decideComputeMode(
+  current: "local" | "companion",
+  explicit: boolean | undefined,
+  probe: CompanionProbe,
+): ComputeModeDecision {
+  if (!probe.reachable) {
+    return { mode: current, switched: false, reason: "companion not reachable" };
+  }
+  if (current === "companion") {
+    return { mode: current, switched: false, reason: "already using companion" };
+  }
+  if (explicit) {
+    return { mode: current, switched: false, reason: "companion detected, explicit local kept" };
+  }
+  return { mode: "companion", switched: true, reason: "companion detected, no explicit choice" };
 }

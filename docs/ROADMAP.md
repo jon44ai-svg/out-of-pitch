@@ -12,7 +12,7 @@ Releases as `out-of-pitch-v<version>.apk`).
 |---|---|---|
 | 1 | Worker-thread separation | **Shipped v0.7.15** — dedicated module worker, transferables, checkpoint ack, soft+hard cancel, main-thread fallback; phone responsiveness/cancel/resume retest pending |
 | 2 | Native ORT in APK | Capacitor + onnxruntime-android tensor bridge, A/B timing vs companion; arm64-only ABI filter to shrink the APK |
-| 3 | Quality tier: RoFormer / HTDemucs | Companion-side precision tier; license flags in `docs/research/model-catalog.md` (HTDemucs weights scientific-only, BS-RoFormer viperx unlicensed) |
+| 3 | Quality tier: RoFormer / HTDemucs | **#3a shipped v0.7.16** — HTDemucs single via companion (allowlist, heaviness shifts, first-run ~80 MB on companion, scientific-only label kept); **#3b Mel-Band Kim pending** companion job API (progress/cancel) before its ~913 MB / 10-15 min eco runs; BS-RoFormer viperx skipped (unlicensed) |
 | 4 | Waveform + loop region | Per-stem waveforms, loop a section (wavesurfer.js pattern) |
 | 5 | Project save/load | Song + stems + mixer settings persisted and restorable |
 | 6 | Companion auto-discovery / embedded | Find the localhost companion without manual URL; longer term embed it (APK) |

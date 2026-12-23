@@ -79,3 +79,34 @@ describe("labels and ranking", () => {
     expect(ranked[0].id).toBe("orig");
   });
 });
+
+describe("companion quality tier catalog (roadmap #3a)", () => {
+  const { models } = parseModelCsv(bundled);
+
+  it("HTDemucs single is a companion model naming htdemucs.yaml (URL-less file kept)", () => {
+    const htdemucs = models.find((m) => m.id === "htdemucs-4s")!;
+    expect(htdemucs.runtime).toBe("companion");
+    expect(htdemucs.engine).toBe("companion");
+    expect(htdemucs.files).toEqual([
+      expect.objectContaining({ name: "htdemucs.yaml", url: "" })]);
+    expect(htdemucs.license).toContain("scientific use only");
+    expect(htdemucs.sizeBytes).toBe(80200000);
+  });
+
+  it("generic bs-roformer row no longer claims MIT", () => {
+    const bs = models.find((m) => m.id === "bs-roformer")!;
+    expect(bs.license).not.toBe("MIT");
+    expect(bs.license).toContain("UNLICENSED");
+  });
+
+  it("URL-less files survive only for companion runtime rows", () => {
+    const csv = [
+      "id,name,task,runtime,license,engine,sample_rate,stems,homepage,description,files,notes,size_bytes,size_note",
+      "a,A,separation,companion,X,companion,44100,vocals,,d,model.yaml,,,,",
+      "b,B,separation,browser,X,,44100,vocals,,d,model.onnx,,,,",
+    ].join("\n");
+    const parsed = parseModelCsv(csv).models;
+    expect(parsed.find((m) => m.id === "a")!.files.map((f) => f.name)).toEqual(["model.yaml"]);
+    expect(parsed.find((m) => m.id === "b")!.files).toEqual([]);
+  });
+});

@@ -54,7 +54,8 @@ describe("model size labels (bug #1: UI didn't know model sizes)", () => {
     const ft = models.find((m) => m.id === "htdemucs-ft")!;
     expect(ft.sizeBytes).toBe(320800000);
     expect(ft.notes).toContain("browser only if WebGPU memory allows");
-    expect(modelSizeLabel(models.find((m) => m.id === "htdemucs-4s")!)).toBe("~135.0 MiB");
+    // #3a: size is now the ~80.2 MB companion checkpoint, not the browser ONNX.
+    expect(modelSizeLabel(models.find((m) => m.id === "htdemucs-4s")!)).toBe("~76.5 MiB");
     expect(modelSizeLabel(models.find((m) => m.id === "htdemucs-6s")!)).toBe("~108.9 MiB");
   });
 

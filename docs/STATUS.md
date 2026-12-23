@@ -1,4 +1,4 @@
-# out-of-pitch feature status — updated 2026-12-24 IST (v0.7.15 worker separation; v0.7.14 arm64 APK; v0.7.13 player)
+# out-of-pitch feature status — updated 2026-12-24 IST (v0.7.16 HTDemucs companion quality tier; v0.7.15 worker separation; v0.7.13 player)
 
 | # | Feature | Status | % |
 |---|---|---|---|
@@ -21,11 +21,14 @@
 | 17 | Medium articles | medium-lessons.md (9 sources) | 100 |
 | 18 | Sorted research files + zip | README index + GLOSSARY + zip attached in chat | 100 |
 
-Tests: 137 passing (unit/integration/e2e/perf/regression/features/worker/player).
-Next wave: roadmap #2 native ORT APK, #3 quality tier, coi-serviceworker. Phone tests pending: worker separation responsiveness/cancel/resume, player Media Session, SCNet eco.
+Tests: 152 passing (unit/integration/e2e/perf/regression/features/worker/player/companion-quality).
+Next wave: roadmap #2 native ORT APK, #3b Mel-Band Kim (needs companion job API), #4 waveform/loop, coi-serviceworker. Phone tests pending: HTDemucs companion run (demucs import + timing/RAM), worker separation responsiveness/cancel/resume, player Media Session, SCNet eco.
 | 19 | Companion downloads Android/iPhone/computer | YouTube tab download box | 100 |
 | 20 | Native Android (Capacitor, not RN) | android/ project + CI APK workflow | 80 |
 | 21 | Local vs native companion compute choice | Settings picker + /capabilities + /separate; SCNet native in Termux companion via onnxruntime (bug #7, v0.7.1), browser fallback | 95 |
 | 22 | Music player | sticky player bar (all tabs): play/pause/stop, seek slider + times, -10s/+10s, loop, Original/Stems preview switching at same position, Songs-tab Preview, mixer edits live-apply; Media Session metadata/playbackState/position + phone lock-screen/notification controls (play/pause/stop/seek) | 90 |
 | 23 | APK auto-release | Android CI publishes every version to GitHub Releases as out-of-pitch-v<version>.apk (first: v0.7.12) | 100 |
 | 24 | Worker-thread separation | Spleeter/MDX/SCNet in dedicated module worker (transferable PCM/stems/checkpoints, checkpoint ack backpressure, soft+hard cancel, watchdog, main-thread fallback with honest status, OPFS model read in worker); UI/player responsive during separation | 90 |
+| 25 | Quality tier: HTDemucs via companion | roadmap #3a: picker group "Companion quality", companion allowlist (htdemucs.yaml, --demucs_shifts 1/2/4 by heaviness), /capabilities qualityModels first-run download state, no silent local fallback; weights scientific-use-only, downloaded by audio-separator on Jon's companion (~80 MB first run), never bundled | 80 |
+| 26 | Companion auto-detect (APK) | start-up /health probe (1.5 s, non-blocking, logged): reachable + no explicit compute-mode choice -> auto-switch to companion with status; explicit local never overridden; Settings shows connected/version or start hint; Android networkSecurityConfig permits cleartext to localhost/127.0.0.1 only | 85 |
+| 27 | Stable APK signing | one keystore signs debug+release from v0.7.16 (cert SHA-256 F4:F0:76:B8:...:EE:0F); PAT cannot write Actions secrets (403) so keystore+password are in the public repo -- personal sideload only, rotate later (android/signing/README.md); Jon uninstalls old APK once, then in-place updates | 85 |

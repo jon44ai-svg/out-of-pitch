@@ -25,6 +25,14 @@ export interface Settings {
   /** Per-mode numeric overrides over public/perf.json defaults. */
   perfOverrides?: PerfOverrides;
   computeMode: ComputeMode;
+  /**
+   * True once the user picks a compute mode themselves. Until then a
+   * reachable companion auto-switches computeMode to "companion" on
+   * start (fresh APK storage defaults to local and Jon never found the
+   * picker -- 2026-12-24). A stored pre-flag "companion" counts as
+   * explicit; stored "local" without the flag does not.
+   */
+  computeModeExplicit?: boolean;
   exportFormat: ExportFormat;
   accent: string;
   animations: boolean;
@@ -51,7 +59,14 @@ const IMPORTED_KEY = "out-of-pitch:imported-csv";
 export function loadSettings(): Settings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
-    if (raw) return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    if (raw) {
+      const stored = JSON.parse(raw) as Partial<Settings>;
+      const settings = { ...DEFAULT_SETTINGS, ...stored };
+      if (stored.computeMode === "companion" && stored.computeModeExplicit === undefined) {
+        settings.computeModeExplicit = true;
+      }
+      return settings;
+    }
   } catch { /* corrupted settings fall back to defaults */ }
   return { ...DEFAULT_SETTINGS };
 }

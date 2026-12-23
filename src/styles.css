@@ -72,7 +72,7 @@ table.formats th, table.formats td { text-align: left; padding: 8px 6px; border-
 @media (max-width: 480px) {
   #app { padding: 12px; }
   .card { padding: 16px; }
-  .tab { font-size: 0.92rem; padding: 8px 2px; }
+  .tab { font-size: 0.8rem; padding: 8px 1px; letter-spacing: -0.01em; }
   button { padding: 9px 13px; }
 }
 
@@ -192,8 +192,8 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 .update-banner button { flex: none; }
 
 /* v0.5: 5 tabs, visual DJ, suggestions, settings groups */
-.tabs { grid-template-columns: repeat(5, 1fr); }
-.tab { font-size: 0.9rem; }
+.tabs { grid-template-columns: repeat(5, 1fr); gap: 6px; }
+.tab { font-size: 0.84rem; padding: 8px 1px; min-width: 0; }
 .visualizer { width: 100%; height: 140px; border-radius: 12px; background: var(--surface-2);
   border: 1px solid var(--border); animation: viz-pulse 2.4s ease-in-out infinite; }
 @keyframes viz-pulse { 0%,100% { filter: brightness(1); } 50% { filter: brightness(1.18); } }

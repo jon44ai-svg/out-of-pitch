@@ -37,7 +37,7 @@ export function parseCsvRows(text: string): string[][] {
   return rows;
 }
 
-function parseFiles(cell: string): ModelFile[] {
+function parseFiles(cell: string, runtime: RuntimeClass): ModelFile[] {
   if (!cell.trim()) return [];
   return cell.split(";").map((entry) => {
     const [name, url, size, sha] = entry.split("|").map((s) => s.trim());
@@ -47,7 +47,11 @@ function parseFiles(cell: string): ModelFile[] {
       sizeBytes: Number(size) > 0 ? Number(size) : 0,
       sha256: sha || undefined,
     };
-  }).filter((f) => f.url);
+  // Companion models (#3a) name a file the companion downloads itself
+  // (e.g. htdemucs.yaml via audio-separator): no URL to fetch here, but
+  // the filename is the whole point -- keep it. Browser/catalog rows
+  // still drop URL-less entries (nothing downloadable, nothing to run).
+  }).filter((f) => f.url || runtime === "companion");
 }
 
 export interface CsvImportResult {
@@ -84,7 +88,7 @@ export function parseModelCsv(text: string): CsvImportResult {
       engine: get("engine") || undefined,
       sampleRate: Number(get("sample_rate")) > 0 ? Number(get("sample_rate")) : undefined,
       stems: get("stems") ? get("stems").split("|").map((s) => s.trim()).filter(Boolean) : undefined,
-      files: parseFiles(get("files")),
+      files: parseFiles(get("files"), RUNTIMES.includes(runtime) ? runtime : "catalog"),
       notes: get("notes") || undefined,
       sizeBytes: Number(get("size_bytes")) > 0 ? Number(get("size_bytes")) : undefined,
       sizeNote: get("size_note") || undefined,

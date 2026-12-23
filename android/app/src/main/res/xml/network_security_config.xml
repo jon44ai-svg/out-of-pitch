@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Companion runs on the same phone (Termux, http://localhost:8787).
+     Capacitor allowMixedContent alone does not lift Android's cleartext
+     block for WebView fetches, so permit cleartext ONLY to loopback.
+     Everything else stays HTTPS-only. -->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>

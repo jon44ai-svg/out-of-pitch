@@ -181,6 +181,103 @@ export const SCNET_MODELS = {
 };
 export const isScnetModelFile = (name) => Object.hasOwn(SCNET_MODELS, name ?? "");
 
+/**
+ * Roadmap #3a (quality tier): audio-separator models the companion will
+ * run, by exact filename. This replaces the old free-form `model` param,
+ * which let any filename trigger an arbitrary model download. Weights are
+ * downloaded by audio-separator itself onto the user's own companion on
+ * first run -- never bundled with or hosted by out-of-pitch (HTDemucs
+ * weights are scientific-use-only; the PWA keeps that label visible).
+ * `quality: true` entries are reported by /capabilities so the PWA can
+ * warn about the first-run download before Separate is tapped.
+ */
+export const AUDIO_SEPARATOR_MODELS = {
+  "htdemucs.yaml": {
+    arch: "demucs",
+    quality: true,
+    stems: ["drums", "bass", "other", "vocals"],
+    downloadNote: "~80 MB checkpoint downloads on the companion on first run",
+    heavinessArgs: {
+      eco: ["--demucs_shifts", "1", "--demucs_overlap", "0.25"],
+      balanced: ["--demucs_shifts", "2", "--demucs_overlap", "0.25"],
+      max: ["--demucs_shifts", "4", "--demucs_overlap", "0.25"],
+    },
+  },
+  // Browser MDX models also run natively here when compute mode is
+  // companion (pre-#3a behaviour, now allowlisted instead of free-form).
+  "UVR-MDX-NET-Voc_FT.onnx": {
+    arch: "mdx",
+    stems: ["vocals", "accompaniment"],
+    heavinessArgs: { eco: [], balanced: [], max: [] },
+  },
+  "UVR-MDX-NET-Inst_HQ_3.onnx": {
+    arch: "mdx",
+    stems: ["vocals", "accompaniment"],
+    heavinessArgs: { eco: [], balanced: [], max: [] },
+  },
+};
+export const isAudioSeparatorModelFile = (name) =>
+  Object.hasOwn(AUDIO_SEPARATOR_MODELS, name ?? "");
+
+/** audio-separator CLI args for an allowlisted model (pure; unit-tested). */
+export function audioSeparatorArgs(modelFile, heaviness, modelDir, outputDir, inputPath) {
+  const spec = AUDIO_SEPARATOR_MODELS[modelFile];
+  if (!spec) throw new Error(`Model not allowlisted on the companion: ${modelFile}`);
+  return [
+    "--model_filename", modelFile,
+    "--model_file_dir", modelDir,
+    "--output_dir", outputDir,
+    "--output_format", "WAV",
+    ...(spec.heavinessArgs[heaviness] ?? spec.heavinessArgs.eco),
+    inputPath,
+  ];
+}
+
+/**
+ * audio-separator names stems "(Vocals)", "(Instrumental)", "(Other)"...
+ * Normalize to the PWA's stem names: Instrumental is the accompaniment;
+ * a 2-stem model's "other" is also the accompaniment (Mel-Band Kim,
+ * roadmap #3b) -- pass that model's aliases to get the mapping.
+ */
+export function normalizeStemName(raw, aliases = {}) {
+  const name = String(raw ?? "").trim().toLowerCase();
+  if (aliases[name]) return aliases[name];
+  if (name === "instrumental") return "accompaniment";
+  return name;
+}
+
+/** Stem name from an audio-separator output filename, or null. */
+export function stemNameFromFile(fileName, aliases = {}) {
+  const match = String(fileName).match(/\(([^)]+)\)[^()]*\.wav$/i);
+  return match ? normalizeStemName(match[1], aliases) : null;
+}
+
+/** Where companion-side model weights live (Termux-safe, never /tmp). */
+export function companionModelDir(env = process.env, home = homedir()) {
+  return env.OOP_MODEL_DIR ||
+    join(env.OOP_CACHE_DIR || join(home, ".cache", "out-of-pitch-companion"), "models");
+}
+
+/**
+ * Quality-tier models + whether their weights are already on this
+ * companion. HTDemucs counts as downloaded when either the yaml or its
+ * .th checkpoint is present (audio-separator fetches both).
+ */
+export async function qualityModelsStatus(modelDir = companionModelDir()) {
+  const { readdir } = await import("node:fs/promises");
+  let present = [];
+  try { present = await readdir(modelDir); } catch { /* nothing downloaded yet */ }
+  return Object.entries(AUDIO_SEPARATOR_MODELS)
+    .filter(([, spec]) => spec.quality)
+    .map(([file, spec]) => ({
+      file,
+      // yaml alone is not enough: it lands before the ~80 MB checkpoint.
+      downloaded: present.includes(file) &&
+        (spec.arch !== "demucs" || present.some((name) => name.endsWith(".th"))),
+      downloadNote: spec.downloadNote ?? null,
+    }));
+}
+
 export function audioSeparatorCandidates(env = process.env, home = homedir()) {
   return [
     env.OOP_AUDIO_SEPARATOR,
@@ -255,7 +352,7 @@ async function makeWorkDir() {
 
 async function ensureScnetModel(modelFile) {
   const { url, sha256 } = SCNET_MODELS[modelFile];
-  const dir = process.env.OOP_MODEL_DIR || join(companionCacheDir(), "models");
+  const dir = companionModelDir();
   await mkdir(dir, { recursive: true });
   const path = join(dir, modelFile);
   const digest = (buf) => createHash("sha256").update(buf).digest("hex");
@@ -361,7 +458,8 @@ const server = createServer(async (req, res) => {
       return json(res, 200, await checkForUpdate());
     }
     if (url.pathname === "/capabilities") {
-      const [sep, scnetPython] = await Promise.all([findAudioSeparator(), findScnetPython()]);
+      const [sep, scnetPython, qualityModels] =
+        await Promise.all([findAudioSeparator(), findScnetPython(), qualityModelsStatus()]);
       const engines = [
         scnetPython && "SCNet 4-stem (onnxruntime, native)",
         sep && "audio-separator (native)",
@@ -372,6 +470,7 @@ const server = createServer(async (req, res) => {
         separationEngine: engines.join(" + ") || null,
         scnet: !!scnetPython,
         audioSeparator: !!sep,
+        qualityModels,
         hint: engines.length ? null : SCNET_INSTALL_HINT,
       });
     }
@@ -399,19 +498,40 @@ const server = createServer(async (req, res) => {
       if (/^(vocals|accompaniment|drums|bass|piano|other)\.fp16\.onnx$/.test(model)) {
         return json(res, 501, { error: `Companion separation failed (501): ${model} is a browser model, not supported by audio-separator` });
       }
+      // Allowlist only (#3a): an unknown filename must not trigger an
+      // arbitrary model download. 501 lets the PWA fall back locally
+      // for browser-runnable models; companion-only models surface it.
+      if (!isAudioSeparatorModelFile(model)) {
+        return json(res, 501, { error:
+          `Companion separation failed (501): ${model} is not a model this companion runs. ` +
+          `Supported: ${Object.keys(AUDIO_SEPARATOR_MODELS).join(", ")} (+ SCNet). ` +
+          `Update the companion if the PWA is newer (phone: UPDATE=1 zsh ~/companion-termux.zsh).` });
+      }
       const sep = await findAudioSeparator();
       if (!sep) return json(res, 501, { error: AUDIO_SEPARATOR_HINT });
+      const spec = AUDIO_SEPARATOR_MODELS[model];
       const dir = await makeWorkDir();
       try {
         const { readdir } = await import("node:fs/promises");
         await writeFile(join(dir, "input.wav"), wav);
         // audio-separator defaults model dir to /tmp (absent in Termux).
-        const modelDir = join(homedir(), ".cache", "out-of-pitch-companion", "models");
+        const modelDir = companionModelDir();
         await mkdir(modelDir, { recursive: true });
-        await run(sep, ["--model_filename", model, "--model_file_dir", modelDir, "--output_dir", dir, "--output_format", "WAV", join(dir, "input.wav")]);
+        try {
+          await run(sep, audioSeparatorArgs(model, heaviness, modelDir, dir, join(dir, "input.wav")));
+        } catch (err) {
+          const detail = String(err.stderr || err.message).slice(-600);
+          return json(res, 500, { error: `audio-separator failed for ${model}: ${detail}` });
+        }
         const files = (await readdir(dir)).filter((f) => f.endsWith(".wav") && f !== "input.wav");
         const stems = [];
-        for (const f of files) stems.push({ name: f.replace(/.*\(([^)]+)\).*/, "$1").toLowerCase(), wavBase64: (await readFile(join(dir, f))).toString("base64") });
+        for (const f of files) {
+          const name = stemNameFromFile(f);
+          if (name) stems.push({ name, wavBase64: (await readFile(join(dir, f))).toString("base64") });
+        }
+        // Stable stem order (catalog order), unknown stems last.
+        stems.sort((a, b) =>
+          (spec.stems.indexOf(a.name) + 1 || 99) - (spec.stems.indexOf(b.name) + 1 || 99));
         if (!stems.length) return json(res, 500, { error: "Companion separation produced no stems." });
         return json(res, 200, { stems });
       } finally { await rm(dir, { recursive: true, force: true }).catch(() => {}); }

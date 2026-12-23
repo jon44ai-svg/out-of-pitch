@@ -32,8 +32,30 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    // Stable signing (2026-12-24): CI debug keystores are ephemeral per
+    // runner, so every release had a different cert and Android refused
+    // in-place updates ("package conflicts with an existing package").
+    // One keystore now signs every build. TRADEOFF: the GitHub PAT cannot
+    // write Actions secrets (403), so the keystore + password live in this
+    // PUBLIC repo -- anyone can sign APKs as this app. Personal sideload
+    // only; rotate to Actions secrets (ANDROID_KEYSTORE_BASE64/PASSWORD)
+    // if the PAT gains secrets permission. Master copy:
+    // ~/workspace/out-of-pitch-signing/ on Jon's VM. See android/signing/README.md.
+    signingConfigs {
+        stable {
+            storeFile file('../signing/outofpitch.p12')
+            storePassword 'yV7N35rx+lGli6HPBPX8KWD49EQLWOvyCntbJMzsVZI='
+            keyAlias 'outofpitch'
+            keyPassword 'yV7N35rx+lGli6HPBPX8KWD49EQLWOvyCntbJMzsVZI='
+            storeType 'PKCS12'
+        }
+    }
     buildTypes {
+        debug {
+            signingConfig signingConfigs.stable
+        }
         release {
+            signingConfig signingConfigs.stable
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }

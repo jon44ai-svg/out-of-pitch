@@ -117,3 +117,100 @@ describe("companion /separate SCNet without onnxruntime (bug #7 e2e)", () => {
     }
   }, 60_000);
 });
+
+describe("companion quality tier allowlist (roadmap #3a)", () => {
+  it("allowlist + heaviness args for HTDemucs, unknown model rejected", async () => {
+    // @ts-expect-error companion server is plain .mjs without types
+    const server = await import("../companion/server.mjs");
+    expect(server.isAudioSeparatorModelFile("htdemucs.yaml")).toBe(true);
+    expect(server.isAudioSeparatorModelFile("UVR-MDX-NET-Voc_FT.onnx")).toBe(true);
+    expect(server.isAudioSeparatorModelFile("model_bs_roformer_ep_317_sdr_12.9755.ckpt")).toBe(false);
+    expect(server.isAudioSeparatorModelFile("../../etc/passwd")).toBe(false);
+    const eco = server.audioSeparatorArgs("htdemucs.yaml", "eco", "/m", "/o", "/o/input.wav");
+    expect(eco).toContain("--demucs_shifts");
+    expect(eco[eco.indexOf("--demucs_shifts") + 1]).toBe("1");
+    expect(eco[eco.indexOf("--demucs_overlap") + 1]).toBe("0.25");
+    const max = server.audioSeparatorArgs("htdemucs.yaml", "max", "/m", "/o", "/o/input.wav");
+    expect(max[max.indexOf("--demucs_shifts") + 1]).toBe("4");
+    expect(() => server.audioSeparatorArgs("nope.ckpt", "eco", "/m", "/o", "/i.wav")).toThrow();
+  });
+
+  it("stem names normalize (Demucs caps, Instrumental, mel-band other)", async () => {
+    // @ts-expect-error companion server is plain .mjs without types
+    const server = await import("../companion/server.mjs");
+    expect(server.stemNameFromFile("input_(Vocals).wav")).toBe("vocals");
+    expect(server.stemNameFromFile("input_(Drums).wav")).toBe("drums");
+    expect(server.stemNameFromFile("input_(Instrumental).wav")).toBe("accompaniment");
+    // Mel-Band Kim (#3b) 2-stem: other -> accompaniment via aliases.
+    expect(server.stemNameFromFile("input_(Other).wav", { other: "accompaniment" }))
+      .toBe("accompaniment");
+    expect(server.stemNameFromFile("input.wav")).toBeNull();
+  });
+
+  it("qualityModelsStatus: yaml alone is not downloaded, yaml+checkpoint is", async () => {
+    const { mkdtempSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    // @ts-expect-error companion server is plain .mjs without types
+    const server = await import("../companion/server.mjs");
+    const dir = mkdtempSync(join(tmpdir(), "oop-quality-"));
+    let status = await server.qualityModelsStatus(dir);
+    expect(status).toEqual([expect.objectContaining({ file: "htdemucs.yaml", downloaded: false })]);
+    writeFileSync(join(dir, "htdemucs.yaml"), "x");
+    status = await server.qualityModelsStatus(dir);
+    expect(status[0].downloaded).toBe(false);
+    writeFileSync(join(dir, "checkpoint.th"), "x");
+    status = await server.qualityModelsStatus(dir);
+    expect(status[0].downloaded).toBe(true);
+  });
+
+  it("fake audio-separator e2e: HTDemucs stems ordered, unknown model 501", async () => {
+    const { chmodSync, mkdtempSync, readFileSync: read, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "oop-fake-sep-"));
+    const argsFile = join(dir, "args.json");
+    const fake = join(dir, "audio-separator");
+    writeFileSync(fake, `#!/usr/bin/env node
+const fs = require("node:fs"); const path = require("node:path");
+fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));
+const out = process.argv[process.argv.indexOf("--output_dir") + 1];
+for (const stem of ["Vocals", "Other", "Drums", "Bass"])
+  fs.writeFileSync(path.join(out, "input_(" + stem + ").wav"), "RIFF" + stem);
+`);
+    chmodSync(fake, 0o755);
+    const port = 18789;
+    const server: ChildProcess = spawn("node", ["companion/server.mjs"], {
+      cwd: new URL("..", import.meta.url).pathname,
+      env: { ...process.env, PORT: String(port), OOP_AUDIO_SEPARATOR: fake, OOP_MODEL_DIR: dir },
+      stdio: "ignore",
+    });
+    try {
+      for (let i = 0; i < 50; i++) {
+        try { if ((await fetch(`http://127.0.0.1:${port}/health`)).ok) break; } catch { /* retry */ }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const caps = await (await fetch(`http://127.0.0.1:${port}/capabilities`)).json();
+      expect(caps.qualityModels).toEqual([
+        expect.objectContaining({ file: "htdemucs.yaml", downloaded: false })]);
+      const res = await fetch(`http://127.0.0.1:${port}/separate?model=htdemucs.yaml&heaviness=balanced`, {
+        method: "POST", body: new Uint8Array([82, 73, 70, 70]),
+        headers: { "Content-Type": "audio/wav" },
+      });
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.stems.map((s: { name: string }) => s.name))
+        .toEqual(["drums", "bass", "other", "vocals"]);
+      const args = JSON.parse(read(argsFile, "utf8")) as string[];
+      expect(args[args.indexOf("--demucs_shifts") + 1]).toBe("2");
+      const unknown = await fetch(`http://127.0.0.1:${port}/separate?model=evil.ckpt`, {
+        method: "POST", body: new Uint8Array([82, 73, 70, 70]),
+        headers: { "Content-Type": "audio/wav" },
+      });
+      expect(unknown.status).toBe(501);
+      expect((await unknown.json()).error).toContain("not a model this companion runs");
+    } finally {
+      server.kill();
+    }
+  }, 60_000);
+});

@@ -29,13 +29,20 @@ describe("PWA shell (jsdom)", () => {
     expect(modelButton).not.toBeNull();
     modelButton.click();
     expect(root.textContent).toContain("Works in this browser");
+    expect(root.textContent).toContain("Companion quality — needs the companion");
     expect(root.textContent).toContain("Catalogued — not runnable yet");
     const options = [...root.querySelectorAll(".picker-option")] as HTMLButtonElement[];
+    // Roadmap #3a: HTDemucs is selectable companion quality, with the
+    // first-run companion download + scientific-only license in the hint.
     const htdemucs = options.find((o) => o.textContent?.includes("HTDemucs 4-stem"))!;
     expect(htdemucs).toBeDefined();
-    expect(htdemucs.disabled).toBe(true);
-    expect(htdemucs.textContent).toContain("~135.0 MiB");
-    expect(htdemucs.textContent).toContain("engine not wired up yet");
+    expect(htdemucs.disabled).toBe(false);
+    expect(htdemucs.textContent).toContain("runs on your companion");
+    expect(htdemucs.textContent).toContain("first run downloads");
+    expect(htdemucs.textContent).toContain("scientific use only");
+    const catalogued = options.find((o) => o.textContent?.includes("HTDemucs 6-stem"))!;
+    expect(catalogued.disabled).toBe(true);
+    expect(catalogued.textContent).toContain("engine not wired up yet");
     expect(options.every((o) => !o.textContent?.includes("size unknown"))).toBe(true);
     // Spleeter 4-stem is runnable now (bug #3), not a dead entry.
     const spleeter4 = options.find((o) => o.textContent?.includes("Spleeter 4-stem"))!;

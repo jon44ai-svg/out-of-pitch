@@ -1,6 +1,19 @@
 # Termux setup changelog — Jon's realme 11 Pro+ (Dimensity 7050)
 Updated on change. Newest first.
 
+## 2026-12-24 — roadmap #3a (v0.7.16): HTDemucs quality tier via companion
+- Companion `/separate` is allowlist-only now (htdemucs.yaml + MDX files;
+  unknown model = 501, no arbitrary downloads). HTDemucs runs through
+  audio-separator in ~/oop-venv (torch already verified); heaviness maps
+  to --demucs_shifts 1/2/4, --demucs_overlap 0.25. First run downloads
+  the ~80 MB checkpoint into ~/.cache/out-of-pitch-companion/models.
+  No new Termux packages needed.
+- To pick this up on the phone: `UPDATE=1 zsh ~/companion-termux.zsh`
+  (companion VERSION 0.7.16; auto-update also notices). Then in the PWA
+  pick "HTDemucs 4-stem" under Companion quality and Separate.
+- Unverified on phone: demucs arch import under Termux torch, real
+  timing/RAM/thermals (est. 3-5 min/song).
+
 ## 2026-12-23 night — bug #7 fix (v0.7.1): SCNet companion via onnxruntime
 - SCNet 4-stem companion separation no longer needs torch/audio-separator:
   companion runs it natively (`companion/scnet_separate.py`) with Termux

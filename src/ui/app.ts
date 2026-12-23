@@ -1,5 +1,5 @@
 import { mergeCatalog, parseModelCsv, searchModels } from "../catalog/csv";
-import { isRunnable } from "../engines/registry";
+import { isCompanionModel, isRunnable, isSelectableSeparation } from "../engines/registry";
 import { createSeparationEngine } from "../engines/worker-client";
 import { decodeAudioFile, downloadBlob, encodeWav } from "../audio/audio";
 import { pitchShiftStereo } from "../audio/pitch";
@@ -14,7 +14,7 @@ import {
 } from "../storage/audioLibrary";
 import {
   downloadYoutubeAudio, fetchYoutubeFormats, formatDuration, formatViews,
-  fetchCapabilities, fetchSuggestions, isCompanionUnavailable, rankFormats, separateViaCompanion, searchYoutube, type YoutubeSearchResult,
+  decideComputeMode, fetchCapabilities, fetchSuggestions, isCompanionUnavailable, probeCompanion, rankFormats, separateViaCompanion, searchYoutube, type CompanionProbe, type YoutubeSearchResult,
 } from "../youtube/companion";
 import { currentCapabilities } from "../runtime/capabilities";
 import { confirmDialog, createFileButton, createPicker } from "./controls";
@@ -112,6 +112,8 @@ export class App {
   private etaEstimator = new SegmentEtaEstimator();
   private perfConfig: PerfConfig = DEFAULT_PERF_CONFIG;
   private checkpoint: CheckpointMeta | null = loadCheckpointMeta();
+  /** Start-up companion probe result (null = still probing). */
+  private companionProbe: CompanionProbe | null = null;
   // Latest known progress, rendered by the 1 s heartbeat between the
   // engine's (possibly minutes-apart) segment callbacks.
   private progress = { label: "", fraction: null as number | null, segmentIndex: 0, segmentCount: 0 };
@@ -200,6 +202,33 @@ export class App {
       this.addLog("separation", `checkpoint offered ${c.modelId} segment ${c.segmentIndex}/${c.segmentCount}`);
     }
     this.render();
+    // Non-blocking: fresh APK/PWA storage defaults to local separation,
+    // so a running companion must be found without hunting in Settings.
+    void this.detectCompanion();
+  }
+
+  /**
+   * Probe the companion once on start. Reachable + no explicit compute
+   * mode choice -> switch to companion and say so. Explicit local is
+   * kept (log only). Result is always logged for Jon's log export.
+   */
+  private async detectCompanion(): Promise<void> {
+    const probe = await probeCompanion(this.settings.companionUrl);
+    this.companionProbe = probe;
+    const decision = decideComputeMode(
+      this.settings.computeMode, this.settings.computeModeExplicit, probe);
+    this.addLog("companion",
+      `probe ${this.settings.companionUrl} reachable=${probe.reachable}` +
+      `${probe.version ? ` version=${probe.version}` : ""} mode=${decision.mode} (${decision.reason})`);
+    if (decision.switched) {
+      this.settings.computeMode = decision.mode;
+      saveSettings(this.settings);
+      this.status = `Companion detected (v${probe.version ?? "?"}) — separation will run there. ` +
+        `Change it in Settings > Where separation runs.`;
+      this.render();
+    } else if (this.view === "settings") {
+      this.render();
+    }
   }
 
   /** Decode a saved song into the Studio. Selecting a song never touches the model choice. */
@@ -272,8 +301,8 @@ export class App {
     // stored as the active separation model; after updating, the Studio
     // stayed stuck on a model that cannot run. Fall back to a runnable
     // one (prefer already-downloaded) instead of honouring the dead pick.
-    if (task === "separation" && chosen && !isRunnable(chosen.engine)) {
-      const runnable = this.catalog.filter((m) => m.task === task && isRunnable(m.engine));
+    if (task === "separation" && chosen && !isSelectableSeparation(chosen)) {
+      const runnable = this.catalog.filter((m) => m.task === task && isSelectableSeparation(m));
       return runnable.find((m) => this.readyIds.has(m.id)) ?? runnable[0] ?? chosen;
     }
     return chosen ?? this.catalog.find((m) => m.task === task && isRunnable(m.engine));
@@ -293,6 +322,12 @@ export class App {
       // job. runSeparation's own ensureDownloaded call (same model id) is
       // the one legitimate path while `separating` is set.
       this.status = "Separation is running — model downloads wait until it finishes or is cancelled.";
+      this.render();
+      return false;
+    }
+    if (isCompanionModel(model)) {
+      this.status = `${model.name} runs on your companion — its weights (${modelSizeLabel(model)}) ` +
+        `download there on first run, nothing to download in this browser. License: ${model.license}.`;
       this.render();
       return false;
     }
@@ -466,7 +501,8 @@ export class App {
     section.append(el("h3", "", "2 · Separation model"));
     const separationModels = this.catalog.filter((m) => m.task === "separation");
     const runnable = separationModels.filter((m) => isRunnable(m.engine));
-    const pending = separationModels.filter((m) => !isRunnable(m.engine));
+    const companionQuality = separationModels.filter((m) => isCompanionModel(m));
+    const pending = separationModels.filter((m) => !isSelectableSeparation(m));
     const active = this.activeModel("separation");
     // Bug #3: runnable and catalogued-only models were mixed in one native
     // dropdown, so most entries looked broken. Now: custom in-app picker,
@@ -483,6 +519,13 @@ export class App {
           label: model.name,
           hint: `${modelSizeLabel(model)}${model.stems?.length ? ` · ${model.stems.join("/")}` : ""}${this.readyIds.has(model.id) ? " · downloaded" : ""}`,
           group: "Works in this browser",
+        })),
+        ...companionQuality.map((model) => ({
+          value: model.id,
+          label: model.name,
+          hint: `runs on your companion · first run downloads ${modelSizeLabel(model)} there` +
+            `${model.stems?.length ? ` · ${model.stems.join("/")}` : ""} · ${model.license}`,
+          group: "Companion quality — needs the companion",
         })),
         ...pending.map((model) => ({
           value: model.id,
@@ -507,7 +550,12 @@ export class App {
     section.append(modelLabel);
     const chosen = active;
     if (chosen?.sizeNote) section.append(el("p", "meta", `Size: ${modelSizeLabel(chosen)} — ${chosen.sizeNote}`));
-    if (chosen && !isRunnable(chosen.engine)) {
+    if (chosen && isCompanionModel(chosen)) {
+      section.append(el("p", "meta",
+        `${chosen.name} is a companion quality model: separation runs on your companion ` +
+        `(phone: Termux, UPDATE=1 zsh ~/companion-termux.zsh if it is older than v0.7.16), ` +
+        `first run downloads ${modelSizeLabel(chosen)} there. License: ${chosen.license}.`));
+    } else if (chosen && !isRunnable(chosen.engine)) {
       section.append(el("p", "meta",
         `${chosen.name} is catalogued (${modelSizeLabel(chosen)}) but its engine is not wired up in this PWA yet, so it cannot separate here today. ` +
         `Your song stays selected above — pick a model under "Works in this browser" to separate now.`));
@@ -515,7 +563,7 @@ export class App {
 
     const separate = el("button", "primary", this.separating ? "Separating…" : "Separate into stems");
     separate.disabled = this.separating || this.downloadingModel || this.downloadingAudio ||
-      !this.source || !chosen || !isRunnable(chosen.engine);
+      !this.source || !chosen || !isSelectableSeparation(chosen);
     separate.onclick = () => { if (chosen) void this.runSeparation(chosen.id); };
     // Bug #5: Cancel sat enabled while idle (and after a failure), inviting
     // taps that did nothing or aborted a stale controller. It is only
@@ -590,10 +638,21 @@ export class App {
     // cannot separate, fall through to the local engine with the reason
     // shown -- never a dead end for a browser-runnable model.
     let fallbackNote = "";
-    if (this.settings.computeMode === "companion" && !opts.resume) {
+    // Roadmap #3a: companion quality models (HTDemucs) have no browser
+    // engine at all -- they always take the companion path, whatever the
+    // compute mode says, and never silently fall back to this device.
+    const companionOnly = isCompanionModel(model);
+    if (companionOnly && opts.resume) {
+      this.status = `${model.name} runs on the companion and has no resumable checkpoint — tap Separate to run it there.`;
+      this.renderStatus();
+      return;
+    }
+    if ((companionOnly || this.settings.computeMode === "companion") && !opts.resume) {
       this.separating = true; this.render();
       try {
-        this.startHeartbeat(`Separating on native companion (${model.name})… phone is only the client`);
+        this.startHeartbeat(companionOnly && this.settings.computeMode !== "companion"
+          ? `${model.name} needs the companion (it cannot run on this device) — separating there…`
+          : `Separating on native companion (${model.name})… phone is only the client`);
         this.renderStatus();
         const modelFile = model.files?.[0]?.name ?? "UVR-MDX-NET-Inst_HQ_3.onnx";
         const stemBlobs = await separateViaCompanion(
@@ -614,6 +673,16 @@ export class App {
         return;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
+        if (companionOnly) {
+          // No local engine exists for this model: say so plainly, with
+          // the companion update/start commands, instead of falling back.
+          this.endHeartbeat();
+          this.status = `${model.name} needs the companion and could not run there: ${message} ` +
+            `Start/update it (phone: UPDATE=1 zsh ~/companion-termux.zsh), or pick a browser model to separate on this device.`;
+          this.addLog("separation", `companion quality failed ${model.name}: ${message}`);
+          this.separating = false; this.render();
+          return;
+        }
         if (!isCompanionUnavailable(message)) {
           this.endHeartbeat();
           this.status = `Companion separation failed: ${message}`;
@@ -1109,7 +1178,8 @@ export class App {
     this.status = `Imported ${parsed.models.length} models.${parsed.errors.length ? ` Warnings: ${parsed.errors.join(" ")}` : ""}`;
     this.render();
     // Honor the download policy for newly imported downloadable models.
-    const downloadable = parsed.models.filter((m) => m.files.length && !this.readyIds.has(m.id));
+    const downloadable = parsed.models.filter(
+      (m) => m.files.length && !isCompanionModel(m) && !this.readyIds.has(m.id));
     if (downloadable.length && this.settings.downloadPolicy === "always") {
       for (const model of downloadable) await this.ensureDownloaded(model);
     } else if (downloadable.length && this.settings.downloadPolicy === "ask") {
@@ -1131,7 +1201,7 @@ export class App {
     const active = loadActiveModels()[model.task] === model.id;
     card.append(el("h4", "", model.name));
     card.append(el("p", "meta",
-      `${TASK_LABELS[model.task]} · ${model.runtime}${isRunnable(model.engine) ? " · runnable here" : " · engine pending"} · ` +
+      `${TASK_LABELS[model.task]} · ${model.runtime}${isRunnable(model.engine) ? " · runnable here" : isCompanionModel(model) ? " · companion quality" : " · engine pending"} · ` +
       `${modelSizeLabel(model)} · ${model.license}` +
       `${model.sampleRate ? ` · ${(model.sampleRate / 1000).toFixed(1)} kHz` : ""}` +
       `${model.stems?.length ? ` · stems: ${model.stems.join("/")}` : ""}` +
@@ -1146,7 +1216,10 @@ export class App {
       download.onclick = () => void this.ensureDownloaded(model);
       row.append(download);
     }
-    if (model.files.length && !isRunnable(model.engine)) {
+    if (isCompanionModel(model)) {
+      row.append(el("span", "meta",
+        `Weights download on the companion on first run (${modelSizeLabel(model)}) — nothing to download here.`));
+    } else if (model.files.length && !isRunnable(model.engine)) {
       row.append(el("span", "meta", "Download not offered until its engine lands — size above is for planning."));
     }
     if (ready) {
@@ -1160,7 +1233,7 @@ export class App {
       };
       row.append(remove);
     }
-    if (!active && (model.task !== "separation" || isRunnable(model.engine))) {
+    if (!active && (model.task !== "separation" || isSelectableSeparation(model))) {
       const setActive = el("button", "", `Use for ${TASK_LABELS[model.task]}`);
       setActive.onclick = () => {
         setActiveModel(model.task, model.id);
@@ -1472,18 +1545,30 @@ export class App {
             { value: "companion", label: "Native companion server (faster)", hint: "SCNet runs natively in the companion (Android Termux onnxruntime counts); other native models need audio-separator. Falls back to this device if the companion cannot separate" },
           ],
           onChange: async (v) => {
-            this.settings.computeMode = v as Settings["computeMode"]; saveSettings(this.settings);
+            this.settings.computeMode = v as Settings["computeMode"];
+            this.settings.computeModeExplicit = true;
+            saveSettings(this.settings);
             if (v === "companion") {
               try {
                 const caps = await fetchCapabilities(this.settings.companionUrl);
+                const quality = (caps.qualityModels ?? []).map((q) =>
+                  `${q.file} ${q.downloaded ? "downloaded" : `not downloaded yet (${q.downloadNote ?? "first run"})`}`).join(", ");
                 this.status = caps.separation
-                  ? `Companion v${caps.version ?? "?"} separation ready (${caps.separationEngine}).`
+                  ? `Companion v${caps.version ?? "?"} separation ready (${caps.separationEngine}).` +
+                    (quality ? ` Quality tier: ${quality}.` : "")
                   : `Companion reachable but native separation not installed. ${caps.hint ?? ""}`;
               } catch { this.status = "Companion not reachable — start it, or switch back to This device."; }
             }
             this.render();
           } });
         const modeLabel = el("div", "field", "Where separation runs"); modeLabel.append(mode); box.append(modeLabel);
+        box.append(el("p", "meta", this.companionProbe === null
+          ? `Companion: checking ${this.settings.companionUrl}…`
+          : this.companionProbe.reachable
+            ? `Companion: connected (v${this.companionProbe.version ?? "?"}) at ${this.settings.companionUrl}` +
+              `${this.settings.computeModeExplicit ? "" : " — auto-detected; pick a mode above to make it explicit"}`
+            : `Companion: not reachable at ${this.settings.companionUrl} — start it ` +
+              `(phone: UPDATE=1 zsh ~/companion-termux.zsh; computer: npm run companion), then reopen the app.`));
         box.append(this.resourceMonitor());
       }},
       { title: "Downloads & companion", keywords: "download policy companion youtube url models", build: (box) => {
