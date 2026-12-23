@@ -146,12 +146,50 @@ function streamYtDlpDownload(res, videoUrl, formatId) {
   res.on("close", () => child.kill());
 }
 
+async function run(cmd, args) {
+  return execFileAsync(cmd, args, { maxBuffer: 64 * 1024 * 1024, timeout: 30 * 60_000 });
+}
+
+async function which(cmd) {
+  try { await run("sh", ["-c", `command -v ${cmd}`]); return cmd; } catch { return null; }
+}
+
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, `http://localhost:${PORT}`);
   try {
     if (req.method === "OPTIONS") { cors(res); res.writeHead(204); return res.end(); }
     if (url.pathname === "/health") {
       return json(res, 200, { ok: true, service: "out-of-pitch-companion", grayjayPluginConfig: GRAYJAY_YT_CONFIG });
+    }
+    if (url.pathname === "/capabilities") {
+      const sep = await which("audio-separator");
+      return json(res, 200, {
+        ok: true, youtube: true, suggest: true,
+        separation: !!sep,
+        separationEngine: sep ? "audio-separator (native)" : null,
+        hint: sep ? null : "Install native separation: uv tool install audio-separator (or pip install audio-separator)",
+      });
+    }
+    if (url.pathname === "/separate" && req.method === "POST") {
+      // Native companion separation: PWA sends WAV, companion runs
+      // audio-separator (UVR models, native CPU/GPU), returns stem WAVs as
+      // multipart-ish JSON with base64 (simple, localhost-only).
+      const sep = await which("audio-separator");
+      if (!sep) return json(res, 501, { error: "Native separation not installed on companion. Run: uv tool install audio-separator" });
+      const model = url.searchParams.get("model") || "UVR-MDX-NET-Inst_HQ_3.onnx";
+      const chunks = []; for await (const c of req) chunks.push(c);
+      const { mkdtemp, writeFile, readdir, readFile, rm } = await import("node:fs/promises");
+      const { tmpdir } = await import("node:os");
+      const dir = await mkdtemp(`${tmpdir()}/oop-sep-`);
+      try {
+        await writeFile(`${dir}/input.wav`, Buffer.concat(chunks));
+        await run(sep, ["--model_filename", model, "--output_dir", dir, "--output_format", "WAV", `${dir}/input.wav`]);
+        const files = (await readdir(dir)).filter((f) => f.endsWith(".wav") && f !== "input.wav");
+        const stems = [];
+        for (const f of files) stems.push({ name: f.replace(/.*\(([^)]+)\).*/, "$1").toLowerCase(), wavBase64: (await readFile(`${dir}/${f}`)).toString("base64") });
+        if (!stems.length) return json(res, 500, { error: "Companion separation produced no stems." });
+        return json(res, 200, { stems });
+      } finally { await rm(dir, { recursive: true, force: true }).catch(() => {}); }
     }
     if (url.pathname === "/youtube/search") {
       const query = (url.searchParams.get("q") || "").trim();
