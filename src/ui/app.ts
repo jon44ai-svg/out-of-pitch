@@ -29,6 +29,10 @@ import {
   saveCheckpointMeta, saveSegmentCheckpoint, type CheckpointMeta,
 } from "../storage/checkpoint";
 import { copyLogs, downloadLogs, shareLogs } from "./logExport";
+import {
+  PlayerEngine, formatTime, wireMediaSession,
+  type AudioContextLike, type MediaSessionLike, type PlayerTrack, type PreviewMode,
+} from "./player";
 
 type View = "studio" | "songs" | "library" | "youtube" | "settings";
 
@@ -72,8 +76,16 @@ export class App {
   private selectedSongId: string | null = loadSelectedSongId();
   private source: SourceAudio | null = null;
   private stems: StemState[] = [];
-  private audioCtx: AudioContext | null = null;
-  private playing: AudioBufferSourceNode[] = [];
+  // Real player (seek/pause/preview + Media Session for the phone's
+  // music player). Engine owns the clock; this class renders its state.
+  private player = new PlayerEngine({
+    createContext: () => new AudioContext({ sampleRate: 44100 }) as unknown as AudioContextLike,
+    getTracks: (mode) => this.playerTracks(mode),
+    onChange: () => { this.syncMediaSession(); this.syncPlayerUi(); },
+    onTick: () => this.syncPlayerUi(),
+  });
+  private syncMediaSession: () => void = () => undefined;
+  private playerScrubbing = false;
   private status = "";
   private abort: AbortController | null = null;
   // Bug #5: Separate stayed tappable while a separation ran; a second tap
@@ -138,6 +150,29 @@ export class App {
 
   constructor(root: HTMLElement) {
     this.root = root;
+    // Phone music player / lock-screen controls (guarded: not every
+    // browser has Media Session).
+    const session = "mediaSession" in navigator
+      ? (navigator.mediaSession as unknown as MediaSessionLike) : null;
+    this.syncMediaSession = wireMediaSession(
+      this.player, session, `${import.meta.env.BASE_URL}icon-512.png`);
+  }
+
+  private playerTracks(mode: PreviewMode): PlayerTrack[] {
+    if (mode === "original") {
+      return this.source
+        ? [{ pcm: this.source.pcm, sampleRate: this.source.sampleRate, gain: 1 }] : [];
+    }
+    return this.stems
+      .filter((state) => !state.muted && !state.detached)
+      .map((state) => ({
+        pcm: this.renderStem(state), sampleRate: state.stem.sampleRate, gain: state.gain,
+      }));
+  }
+
+  /** Mixer edits apply live: restart stems preview at the same position. */
+  private refreshPlayerIfStems(): void {
+    if (this.player.mode === "stems") void this.player.refresh();
   }
 
   async init(): Promise<void> {
@@ -176,6 +211,8 @@ export class App {
     try {
       this.source = await decodeAudioFile(blob, song.title, song.origin);
       if (!opts.keepStems) this.stems = [];
+      this.player.load(song.title, this.source.durationSec);
+      if (opts.keepStems && this.stems.length) void this.player.setMode("stems");
       this.selectedSongId = song.id;
       saveSelectedSongId(song.id);
       if (!opts.quiet) {
@@ -192,6 +229,7 @@ export class App {
   private async saveAndSelect(blob: Blob, title: string, origin: string, sourceKey?: string): Promise<void> {
     this.source = await decodeAudioFile(blob, title, origin);
     this.stems = [];
+    this.player.load(title, this.source.durationSec);
     try {
       const song = await this.audioLibrary.add(blob, title, origin, this.source.durationSec, sourceKey);
       this.songs = this.audioLibrary.list();
@@ -336,7 +374,9 @@ export class App {
     if (this.view === "settings") main.append(this.settingsView());
     const status = el("div", "status", this.status);
     status.setAttribute("role", "status");
-    this.root.append(header, nav, status, main);
+    this.root.append(header, nav, status);
+    if (this.source) this.root.append(this.playerBar());
+    this.root.append(main);
   }
 
   // ---------- Studio ----------
@@ -386,6 +426,7 @@ export class App {
           this.selectedSongId = null;
           this.source = null;
           this.stems = [];
+          this.player.load("", 0);
           this.status = song ? `Removed "${song.title}" from the saved songs.` : "Song removed.";
           this.render();
         };
@@ -563,6 +604,7 @@ export class App {
           stems.push({ name: sb.name, pcm: decoded.pcm, sampleRate: decoded.sampleRate });
         }
         this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, muted: false, detached: false, rendered: null }));
+        if (this.player.state !== "playing") void this.player.setMode("stems");
         this.status = `Stems ready from companion: ${stems.map((x) => x.name).join(", ")}.`;
         this.addLog("separation", `companion done ${model.name}`);
         await clearCheckpoint(); this.checkpoint = null;
@@ -646,6 +688,7 @@ export class App {
       this.addLog("separation", `done ${model.name} in ${((performance.now() - this.engineStartedAt) / 1000).toFixed(1)}s engine, ${((performance.now() - this.separationStartedAt) / 1000).toFixed(1)}s total`);
       await clearCheckpoint(); this.checkpoint = null;
       this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, muted: false, detached: false, rendered: null }));
+      if (this.player.state !== "playing") void this.player.setMode("stems");
       this.status = `Stems ready: ${stems.map((s) => s.name).join(", ")}. Pitch each one below.`;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -688,20 +731,22 @@ export class App {
         state.rendered = null;
         pitchLabel.textContent = `${state.semitones > 0 ? "+" : ""}${state.semitones} st`;
       };
+      pitch.onchange = () => this.refreshPlayerIfStems();
       const gain = el("input");
       gain.type = "range";
       gain.min = "0";
       gain.max = "200";
       gain.value = String(state.gain * 100);
       gain.oninput = () => { state.gain = Number(gain.value) / 100; };
+      gain.onchange = () => this.refreshPlayerIfStems();
       const mute = el("button", "", state.muted ? "Unmute" : "Mute");
-      mute.onclick = () => { state.muted = !state.muted; this.render(); };
+      mute.onclick = () => { state.muted = !state.muted; this.render(); this.refreshPlayerIfStems(); };
       const detach = el("button", "", state.detached ? "Attach" : "Detach");
       detach.title = "Detached stems are excluded from play and mix export";
-      detach.onclick = () => { state.detached = !state.detached; this.render(); };
+      detach.onclick = () => { state.detached = !state.detached; this.render(); this.refreshPlayerIfStems(); };
       const reset = el("button", "", "Reset");
       reset.title = "Reset pitch and gain for this stem";
-      reset.onclick = () => { state.semitones = 0; state.gain = 1; state.muted = false; state.rendered = null; this.render(); };
+      reset.onclick = () => { state.semitones = 0; state.gain = 1; state.muted = false; state.rendered = null; this.render(); this.refreshPlayerIfStems(); };
       const exportStem = el("button", "", `Export ${this.settings.exportFormat.toUpperCase()}`);
       exportStem.onclick = () => void this.exportPcm(this.renderStem(state), state.stem.sampleRate,
         `${state.stem.name}${state.semitones ? `_${state.semitones}st` : ""}`);
@@ -710,14 +755,13 @@ export class App {
       wrap.append(row);
     }
     const controls = el("div", "row");
-    const play = el("button", "primary", "Play stems together");
-    play.onclick = () => void this.playStems();
-    const stop = el("button", "", "Stop");
-    stop.onclick = () => this.stopStems();
+    controls.append(el("span", "meta",
+      "Preview with the player above: Stems mode plays this mix (pitch/gain/mute/detach apply live), Original plays the untouched song."));
     const resetAll = el("button", "", "Reset all sliders");
     resetAll.onclick = () => {
       for (const st of this.stems) { st.semitones = 0; st.gain = 1; st.muted = false; st.detached = false; st.rendered = null; }
       this.render();
+      this.refreshPlayerIfStems();
     };
     const exportMix = el("button", "", `Export mix ${this.settings.exportFormat.toUpperCase()}`);
     exportMix.onclick = () => {
@@ -744,10 +788,11 @@ export class App {
           if (st) { st.semitones = saved.semitones ?? 0; st.gain = saved.gain ?? 1; st.muted = !!saved.muted; st.detached = !!saved.detached; st.rendered = null; }
         }
         this.status = "Preset applied.";
+        this.refreshPlayerIfStems();
       } catch { this.status = "Preset import failed: not a valid preset JSON."; }
       this.render();
     }});
-    controls.append(play, stop, resetAll, exportMix, presetOut, presetIn);
+    controls.append(resetAll, exportMix, presetOut, presetIn);
     wrap.append(controls);
     return wrap;
   }
@@ -759,35 +804,108 @@ export class App {
     return state.rendered;
   }
 
-  private async playStems(): Promise<void> {
-    this.stopStems();
-    this.audioCtx ??= new AudioContext({ sampleRate: 44100 });
-    await this.audioCtx.resume();
-    const startAt = this.audioCtx.currentTime + 0.1;
-    for (const state of this.stems) {
-      if (state.muted || state.detached) continue;
-      const pcm = this.renderStem(state);
-      const frames = pcm.length / 2;
-      const buffer = this.audioCtx.createBuffer(2, frames, state.stem.sampleRate);
-      for (let ch = 0; ch < 2; ch++) {
-        const data = buffer.getChannelData(ch);
-        for (let i = 0; i < frames; i++) data[i] = pcm[i * 2 + ch];
-      }
-      const node = this.audioCtx.createBufferSource();
-      node.buffer = buffer;
-      const gainNode = this.audioCtx.createGain();
-      gainNode.gain.value = state.gain;
-      node.connect(gainNode).connect(this.audioCtx.destination);
-      node.start(startAt);
-      this.playing.push(node);
+  // ---------- Player bar (seek / preview / phone music player) ----------
+  private playerBar(): HTMLElement {
+    const bar = el("section", "player-bar");
+    bar.setAttribute("aria-label", "Music player");
+    const title = el("div", "player-title",
+      `${this.player.title} — ${this.player.mode === "stems" ? "stems preview" : "original"}`);
+    title.dataset.player = "title";
+    const controls = el("div", "row player-controls");
+    const mk = (action: string, label: string, primary = false) => {
+      const button = el("button", primary ? "primary" : "", label);
+      button.dataset.player = action;
+      return button;
+    };
+    const back = mk("back", "-10s");
+    back.onclick = () => void this.player.seekBy(-10);
+    const toggle = mk("toggle", this.player.state === "playing" ? "Pause" : "Play", true);
+    toggle.onclick = () => void this.player.toggle();
+    const stop = mk("stop", "Stop");
+    stop.onclick = () => this.player.stop();
+    const fwd = mk("fwd", "+10s");
+    fwd.onclick = () => void this.player.seekBy(10);
+    const loop = mk("loop", "Loop");
+    loop.setAttribute("aria-pressed", String(this.player.loop));
+    if (this.player.loop) loop.classList.add("active");
+    loop.onclick = () => this.player.setLoop(!this.player.loop);
+    const original = mk("original", "Original");
+    if (this.player.mode === "original") original.classList.add("active");
+    original.onclick = () => void this.player.setMode("original");
+    const stemsBtn = mk("stems", "Stems");
+    stemsBtn.disabled = !this.stems.length;
+    stemsBtn.title = this.stems.length ? "Preview the stem mix" : "Separate into stems first";
+    if (this.player.mode === "stems") stemsBtn.classList.add("active");
+    stemsBtn.onclick = () => void this.player.setMode("stems");
+    controls.append(back, toggle, stop, fwd, loop, original, stemsBtn);
+
+    const seekRow = el("div", "row player-seek-row");
+    const time = el("span", "player-time", formatTime(this.player.positionSec()));
+    time.dataset.player = "time";
+    const seek = el("input", "player-seek");
+    seek.type = "range";
+    seek.min = "0";
+    seek.max = String(Math.max(0.1, this.player.durationSec));
+    seek.step = "0.1";
+    seek.value = String(this.player.positionSec());
+    seek.setAttribute("aria-label", "Seek");
+    seek.dataset.player = "seek";
+    // Scrub: label follows the thumb, audio seeks on release (change),
+    // so dragging does not restart buffer sources dozens of times.
+    seek.oninput = () => {
+      this.playerScrubbing = true;
+      time.textContent = formatTime(Number(seek.value));
+    };
+    seek.onchange = () => {
+      this.playerScrubbing = false;
+      void this.player.seek(Number(seek.value));
+    };
+    const total = el("span", "player-time", formatTime(this.player.durationSec));
+    seekRow.append(time, seek, total);
+    bar.append(title, controls, seekRow);
+    return bar;
+  }
+
+  /** Update only the player DOM (tick + state changes; no full render). */
+  private syncPlayerUi(): void {
+    const bar = this.root.querySelector(".player-bar");
+    if (!bar) return;
+    const q = (action: string) =>
+      bar.querySelector(`[data-player="${action}"]`) as HTMLElement | null;
+    const toggle = q("toggle");
+    if (toggle) toggle.textContent = this.player.state === "playing" ? "Pause" : "Play";
+    const title = q("title");
+    if (title) {
+      title.textContent =
+        `${this.player.title} — ${this.player.mode === "stems" ? "stems preview" : "original"}`;
+    }
+    for (const [action, active] of [
+      ["loop", this.player.loop],
+      ["original", this.player.mode === "original"],
+      ["stems", this.player.mode === "stems"],
+    ] as const) {
+      const node = q(action);
+      node?.classList.toggle("active", active);
+      if (action === "loop") node?.setAttribute("aria-pressed", String(active));
+      if (action === "stems") (node as HTMLButtonElement | null)!.disabled = !this.stems.length;
+    }
+    if (!this.playerScrubbing) {
+      const seek = q("seek") as HTMLInputElement | null;
+      if (seek) seek.value = String(this.player.positionSec());
+      const time = q("time");
+      if (time) time.textContent = formatTime(this.player.positionSec());
     }
   }
 
-  private stopStems(): void {
-    for (const node of this.playing) { try { node.stop(); } catch { /* already stopped */ } }
-    this.playing = [];
+  /** Songs tab preview: load (if needed) and play the original. */
+  private async previewSong(song: SavedSong): Promise<void> {
+    if (song.id !== this.selectedSongId || !this.source) {
+      if (!(await this.loadSong(song, { keepStems: false }))) { this.render(); return; }
+    }
+    this.status = `Previewing "${song.title}" — controls in the player above, and on your phone's music player.`;
+    this.render();
+    await this.player.play();
   }
-
 
   // ---------- Songs (audio library, separate from Models) ----------
   private songsView(): HTMLElement {
@@ -803,11 +921,13 @@ export class App {
         card.append(el("h4", "", song.title),
           el("p", "meta", `${sizeLabel(song.sizeBytes)}${song.durationSec ? ` · ${song.durationSec.toFixed(0)}s` : ""} · ${song.origin}${song.id === this.selectedSongId ? " · SELECTED" : ""}`));
         const row = el("div", "row");
+        const preview = el("button", "", "Preview");
+        preview.onclick = () => void this.previewSong(song);
         const use = el("button", "primary", "Use in Studio");
         use.onclick = async () => { await this.loadSong(song, { keepStems: false }); this.view = "studio"; this.render(); };
         const del = el("button", "", "Delete");
         del.onclick = async () => { await this.audioLibrary.delete(song.id); this.songs = this.audioLibrary.list(); this.render(); };
-        row.append(use, del); card.append(row); list.append(card);
+        row.append(preview, use, del); card.append(row); list.append(card);
       }
       if (!list.children.length) list.append(el("p", "meta", "No songs match."));
     };

@@ -208,3 +208,17 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 
 .download-link { display:inline-block; padding:8px 12px; border:1px solid var(--border); border-radius:999px; background:var(--surface-2); color:var(--text); text-decoration:none; }
 .logs-text { width: 100%; box-sizing: border-box; font-family: monospace; font-size: 0.75rem; }
+
+/* Music player bar: sticky so seek/pause stay reachable in every tab. */
+.player-bar {
+  position: sticky; top: 8px; z-index: 20;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 16px; padding: 12px 16px; margin: 8px 0 14px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.player-title { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.player-controls { margin: 10px 0 4px; }
+.player-controls button.active { background: var(--accent); color: #1a1230; font-weight: 700; border-color: transparent; }
+.player-seek-row { margin: 4px 0 0; flex-wrap: nowrap; }
+.player-seek { flex: 1; min-width: 0; padding: 0; }
+.player-time { font-variant-numeric: tabular-nums; color: var(--muted); min-width: 44px; text-align: center; }

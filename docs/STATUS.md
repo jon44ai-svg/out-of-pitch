@@ -1,4 +1,4 @@
-# out-of-pitch feature status — updated 2026-12-23 night IST (v0.7.1, bug #7 fix)
+# out-of-pitch feature status — updated 2026-12-24 IST (v0.7.13 player; v0.7.12 auto-release APK)
 
 | # | Feature | Status | % |
 |---|---|---|---|
@@ -26,3 +26,5 @@ Next wave: worker separation, MDX-variant engines, coi-serviceworker. SCNet phon
 | 19 | Companion downloads Android/iPhone/computer | YouTube tab download box | 100 |
 | 20 | Native Android (Capacitor, not RN) | android/ project + CI APK workflow | 80 |
 | 21 | Local vs native companion compute choice | Settings picker + /capabilities + /separate; SCNet native in Termux companion via onnxruntime (bug #7, v0.7.1), browser fallback | 95 |
+| 22 | Music player | sticky player bar (all tabs): play/pause/stop, seek slider + times, -10s/+10s, loop, Original/Stems preview switching at same position, Songs-tab Preview, mixer edits live-apply; Media Session metadata/playbackState/position + phone lock-screen/notification controls (play/pause/stop/seek) | 90 |
+| 23 | APK auto-release | Android CI publishes every version to GitHub Releases as out-of-pitch-v<version>.apk (first: v0.7.12) | 100 |
