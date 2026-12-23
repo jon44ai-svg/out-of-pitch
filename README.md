@@ -6,7 +6,7 @@ YouTube source, which goes through a small local companion (see below).
 
 **Live:** https://jon44ai-svg.github.io/out-of-pitch/ (GitHub Pages, deployed by Actions on every push to `main`)
 
-## What it does (v0.3)
+## What it does (v0.4)
 
 - **Studio** — pick a song from **Saved songs** (every upload / YouTube fetch
   is kept in OPFS and stays selectable across model switches and reloads;
@@ -21,10 +21,12 @@ YouTube source, which goes through a small local companion (see below).
 - **CSV import** — import your own model list (`public/models.csv` is the
   bundled one; format documented in `src/catalog/csv.ts`). Download policy in
   Settings: ask first (with total size), download automatically, or never.
-- **YouTube source** — paste a URL, the companion lists audio formats
-  (codec/container/bitrate/sample rate/size, original language first), you
-  choose the bitrate, it downloads and lands in the Studio. Higher bitrate =
-  better separation input.
+- **YouTube source** — search YouTube (song/artist) or paste a URL; the
+  companion searches (`GET /youtube/search`, yt-dlp `ytsearch`) and lists
+  audio formats (codec/container/bitrate/sample rate/size, original
+  language first), you choose the bitrate, it downloads and lands in the
+  Studio. Higher bitrate = better separation input. (Search needs a current
+  companion: on the phone re-run with `UPDATE=1 zsh companion/termux.zsh`.)
 - **PWA** — installable, offline app shell; models persist in OPFS.
 
 ## Runnable today vs catalogued
@@ -66,7 +68,7 @@ a drop or restart continues where it left off:
 zsh companion/termux.zsh          # UPDATE=1 to refresh code + yt-dlp
 ```
 
-v1 lists/downloads formats via yt-dlp behind the API the Grayjay-plugin host
+v1 searches and lists/downloads formats via yt-dlp behind the API the Grayjay-plugin host
 will expose; v2 fetches Grayjay's `YoutubeScript.js` at runtime (AGPL — never
 vendored) and runs it with bridge shims. Design + evidence:
 `docs/research/grayjay-youtube-source.md`.
@@ -92,7 +94,7 @@ src/catalog/    CSV parsing, merge, search
 src/storage/    OPFS model store, settings, active-model-per-task
 src/audio/      decode/resample, WAV encode, STFT/FFT, phase-vocoder pitch
 src/engines/    separation engine contract + Spleeter/MDX (ONNX Runtime Web)
-src/youtube/    companion client + format ranking
+src/youtube/    companion client (search + formats) + format ranking
 src/ui/         Studio / Library / YouTube / Settings views
 companion/      localhost YouTube source server
 public/models.csv  bundled model catalog (import your own in the Library)

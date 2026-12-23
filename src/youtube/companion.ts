@@ -13,22 +13,68 @@ export interface YoutubeFormats {
   formats: AudioFormatOption[];
 }
 
-export async function fetchYoutubeFormats(companionUrl: string, videoUrl: string): Promise<YoutubeFormats> {
-  const endpoint = `${companionUrl.replace(/\/$/, "")}/youtube/formats?url=${encodeURIComponent(videoUrl)}`;
+export interface YoutubeSearchResult {
+  id: string;
+  title: string;
+  url: string;
+  durationSec: number;
+  channel: string;
+  viewCount?: number;
+  thumbnailUrl?: string;
+}
+
+async function companionJson<T>(companionUrl: string, path: string): Promise<T> {
+  const endpoint = `${companionUrl.replace(/\/$/, "")}${path}`;
   let response: Response;
   try {
     response = await fetch(endpoint);
   } catch {
     throw new Error(
       `Companion not reachable at ${companionUrl}. Start it with: npm run companion ` +
-        `(or set the companion URL in Settings). Uploading a file works without it.`,
+        `(on the phone: zsh companion/termux.zsh; or set the companion URL in Settings). ` +
+        `Uploading a file works without it.`,
     );
   }
   if (!response.ok) {
     const body = await response.text().catch(() => "");
-    throw new Error(`Companion error (HTTP ${response.status}): ${body.slice(0, 300)}`);
+    // An old companion has no /youtube/search (bug #4) — say so plainly.
+    if (response.status === 404 && path.startsWith("/youtube/search")) {
+      throw new Error(
+        "Your companion is too old for YouTube search (no /youtube/search). " +
+          "Update it: UPDATE=1 zsh companion/termux.zsh (phone) or git pull + npm run companion (computer), then search again. " +
+          "Pasting a YouTube URL below still works with the old companion.",
+      );
+    }
+    let detail = body.slice(0, 300);
+    try {
+      const parsed = JSON.parse(body) as { error?: string };
+      if (parsed.error) detail = parsed.error;
+    } catch { /* keep raw body */ }
+    throw new Error(`Companion error (HTTP ${response.status}): ${detail}`);
   }
-  return (await response.json()) as YoutubeFormats;
+  return (await response.json()) as T;
+}
+
+/** Search YouTube via the companion (yt-dlp ytsearch in v1; Grayjay plugin in v2). */
+export async function searchYoutube(
+  companionUrl: string,
+  query: string,
+  limit = 12,
+): Promise<YoutubeSearchResult[]> {
+  const q = query.trim();
+  if (!q) throw new Error("Type something to search YouTube for.");
+  const data = await companionJson<{ query: string; results: YoutubeSearchResult[] }>(
+    companionUrl,
+    `/youtube/search?q=${encodeURIComponent(q)}&limit=${limit}`,
+  );
+  return data.results ?? [];
+}
+
+export async function fetchYoutubeFormats(companionUrl: string, videoUrl: string): Promise<YoutubeFormats> {
+  return companionJson<YoutubeFormats>(
+    companionUrl,
+    `/youtube/formats?url=${encodeURIComponent(videoUrl)}`,
+  );
 }
 
 /** Download the chosen format through the companion (it proxies the media URL). */
@@ -59,4 +105,23 @@ export function rankFormats(formats: AudioFormatOption[]): AudioFormatOption[] {
     if (!!a.original !== !!b.original) return a.original ? -1 : 1;
     return b.bitrateKbps - a.bitrateKbps;
   });
+}
+
+/** 754 -> "12:34", 3725 -> "1:02:05", 0/unknown -> "". */
+export function formatDuration(durationSec: number): string {
+  if (!durationSec || durationSec <= 0) return "";
+  const total = Math.round(durationSec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = total % 60;
+  const mm = h ? String(m).padStart(2, "0") : String(m);
+  return `${h ? `${h}:` : ""}${mm}:${String(sec).padStart(2, "0")}`;
+}
+
+/** 1234567 -> "1.2M views". */
+export function formatViews(viewCount: number | undefined): string {
+  if (viewCount === undefined || viewCount === null) return "";
+  if (viewCount >= 1_000_000) return `${(viewCount / 1_000_000).toFixed(1)}M views`;
+  if (viewCount >= 1_000) return `${(viewCount / 1_000).toFixed(1)}K views`;
+  return `${viewCount} views`;
 }

@@ -7,7 +7,8 @@
  * with its YouTube plugin (AGPL-3.0 JS, plugins.grayjay.app) running in a
  * native host. This companion is that host's stand-in on your machine:
  *
- *   v1 (this file): yt-dlp lists/downloads audio formats behind the same API
+ *   v1 (this file): yt-dlp searches YouTube and lists/downloads audio
+ *                   formats behind the same API
  *                   the Grayjay-plugin host will expose.
  *   v2 (planned):   fetch YoutubeScript.js at runtime (never vendor AGPL
  *                   code) and run it with bridge/http/domParser shims.
@@ -22,6 +23,7 @@
 import { createServer } from "node:http";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { pathToFileURL } from "node:url";
 
 const execFileAsync = promisify(execFile);
 const PORT = Number(process.env.PORT || 8787);
@@ -41,21 +43,49 @@ function json(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-async function youtubeFormats(videoUrl) {
+async function runYtDlp(args) {
   let stdout;
   try {
-    ({ stdout } = await execFileAsync(
-      "yt-dlp",
-      ["-J", "--no-playlist", "--no-warnings", videoUrl],
-      { maxBuffer: 32 * 1024 * 1024, timeout: 60_000 },
-    ));
+    ({ stdout } = await execFileAsync("yt-dlp", args, { maxBuffer: 32 * 1024 * 1024, timeout: 60_000 }));
   } catch (err) {
     if (err.code === "ENOENT") {
       throw new Error("yt-dlp not found on PATH. Install it (pipx install yt-dlp / pkg install yt-dlp) or wait for the Grayjay-plugin host (v2).");
     }
     throw new Error(`yt-dlp failed: ${String(err.stderr || err.message).slice(0, 400)}`);
   }
-  const info = JSON.parse(stdout);
+  return JSON.parse(stdout);
+}
+
+/** Normalize yt-dlp flat-playlist search entries to the PWA's result shape. */
+export function normalizeSearchEntries(entries) {
+  return (entries || [])
+    .filter((e) => e && e.id && e.title)
+    .map((e) => {
+      const thumbs = Array.isArray(e.thumbnails) ? e.thumbnails.filter((t) => t && t.url) : [];
+      // Prefer a mid-size thumb (~320px) for the result list; fall back to any.
+      const thumb = thumbs.find((t) => (t.width || 0) >= 300 && (t.width || 0) <= 480) || thumbs[thumbs.length - 1];
+      return {
+        id: String(e.id),
+        title: String(e.title),
+        url: e.webpage_url || e.url || `https://www.youtube.com/watch?v=${e.id}`,
+        durationSec: typeof e.duration === "number" ? e.duration : 0,
+        channel: e.channel || e.uploader || "",
+        viewCount: typeof e.view_count === "number" ? e.view_count : undefined,
+        thumbnailUrl: e.thumbnail || thumb?.url || undefined,
+      };
+    });
+}
+
+async function youtubeSearch(query, limit) {
+  const info = await runYtDlp([
+    "-J", "--flat-playlist", "--no-warnings",
+    `ytsearch${limit}:${query}`,
+  ]);
+  return { query, results: normalizeSearchEntries(info.entries) };
+}
+
+async function youtubeFormats(videoUrl) {
+  const info = await runYtDlp(["-J", "--no-playlist", "--no-warnings", videoUrl]);
   const formats = (info.formats || [])
     .filter((f) => f.acodec && f.acodec !== "none" && (!f.vcodec || f.vcodec === "none") && f.url)
     .map((f) => ({
@@ -103,6 +133,13 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/health") {
       return json(res, 200, { ok: true, service: "out-of-pitch-companion", grayjayPluginConfig: GRAYJAY_YT_CONFIG });
     }
+    if (url.pathname === "/youtube/search") {
+      const query = (url.searchParams.get("q") || "").trim();
+      if (!query) return json(res, 400, { error: "Missing ?q=" });
+      if (query.length > 200) return json(res, 400, { error: "Query too long (max 200 chars)" });
+      const limit = Math.min(25, Math.max(1, Number(url.searchParams.get("limit")) || 12));
+      return json(res, 200, await youtubeSearch(query, limit));
+    }
     if (url.pathname === "/youtube/formats") {
       const videoUrl = url.searchParams.get("url");
       if (!videoUrl) return json(res, 400, { error: "Missing ?url=" });
@@ -119,6 +156,9 @@ const server = createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, "127.0.0.1", () => {
-  console.log(`out-of-pitch companion on http://localhost:${PORT} (YouTube source only; everything else runs in the PWA)`);
-});
+// Only listen when run directly (tests import normalizeSearchEntries).
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  server.listen(PORT, "127.0.0.1", () => {
+    console.log(`out-of-pitch companion on http://localhost:${PORT} (YouTube source only; everything else runs in the PWA)`);
+  });
+}

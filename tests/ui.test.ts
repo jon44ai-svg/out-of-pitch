@@ -62,4 +62,59 @@ describe("PWA shell (jsdom)", () => {
     expect(root.textContent).toMatch(/WebGPU|WASM/);
     vi.unstubAllGlobals();
   });
+
+  it("YouTube tab has search (bug #4) and a result lists formats", async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes("/youtube/search")) {
+        expect(u).toContain("q=get%20lucky");
+        return new Response(JSON.stringify({
+          query: "get lucky",
+          results: [{
+            id: "abc", title: "Get Lucky (Official)", url: "https://www.youtube.com/watch?v=abc",
+            durationSec: 248, channel: "Daft Punk", viewCount: 1_200_000,
+            thumbnailUrl: "https://i.ytimg.com/mid.jpg",
+          }],
+        }));
+      }
+      if (u.includes("/youtube/formats")) {
+        return new Response(JSON.stringify({
+          title: "Get Lucky (Official)", durationSec: 248,
+          formats: [{
+            id: "251", container: "webm", codec: "opus", bitrateKbps: 160,
+            sampleRateHz: 48000, sizeBytes: 5_000_000, url: "https://rr.googlevideo.com/x",
+          }],
+        }));
+      }
+      return new Response(catalogCsv);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const root = document.createElement("div");
+    document.body.append(root);
+    await new App(root).init();
+
+    const ytTab = [...root.querySelectorAll(".tab")].find((t) => t.textContent === "YouTube") as HTMLButtonElement;
+    ytTab.click();
+    // Search box first, paste-URL kept below it.
+    const search = root.querySelector('input[aria-label="Search YouTube"]') as HTMLInputElement;
+    expect(search).not.toBeNull();
+    expect(root.querySelector('input[aria-label="YouTube URL"]')).not.toBeNull();
+    expect(root.textContent).toContain("Search YouTube");
+    expect(root.textContent).toContain("Or paste a YouTube URL");
+
+    search.value = "get lucky";
+    const searchButton = [...root.querySelectorAll("button")].find((b) => b.textContent === "Search") as HTMLButtonElement;
+    searchButton.click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Get Lucky (Official)"));
+    expect(root.textContent).toContain("Daft Punk · 4:08 · 1.2M views");
+    expect(root.querySelector("img.yt-thumb")).not.toBeNull();
+
+    // Picking the result lists its audio formats (existing chooser).
+    const pick = [...root.querySelectorAll(".yt-result button")]
+      .find((b) => b.textContent === "List audio formats") as HTMLButtonElement;
+    pick.click();
+    await vi.waitFor(() => expect(root.textContent).toContain("160 kbps"));
+    expect(root.textContent).toContain("Use this");
+    vi.unstubAllGlobals();
+  });
 });

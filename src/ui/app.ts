@@ -11,7 +11,10 @@ import { hasKnownSize, modelSizeLabel, sizeLabel, totalSizeBytes } from "../type
 import {
   AudioLibrary, loadSelectedSongId, saveSelectedSongId, type SavedSong,
 } from "../storage/audioLibrary";
-import { downloadYoutubeAudio, fetchYoutubeFormats, rankFormats } from "../youtube/companion";
+import {
+  downloadYoutubeAudio, fetchYoutubeFormats, formatDuration, formatViews,
+  rankFormats, searchYoutube, type YoutubeSearchResult,
+} from "../youtube/companion";
 import { currentCapabilities } from "../runtime/capabilities";
 import { confirmDialog, createFileButton, createPicker } from "./controls";
 
@@ -57,6 +60,9 @@ export class App {
   private status = "";
   private abort: AbortController | null = null;
   private installPrompt: { prompt(): Promise<void> } | null = null;
+  private ytQuery = "";
+  private ytResults: YoutubeSearchResult[] = [];
+  private ytSearched = false;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -622,30 +628,123 @@ export class App {
     const section = el("section", "card");
     section.append(el("h2", "", "YouTube source (via companion)"));
     section.append(el("p", "meta",
-      "YouTube is the one thing this PWA depends on outside itself: a browser cannot fetch YouTube audio directly, " +
-      "so a small local companion lists the same audio sources Grayjay's YouTube plugin exposes — codec, bitrate, " +
-      "sample rate, size — and you choose. Start it with `npm run companion`. Uploads, models, separation and pitch need no companion."));
-    const urlInput = el("input");
-    urlInput.type = "url";
-    urlInput.placeholder = "https://www.youtube.com/watch?v=…";
-    const listButton = el("button", "primary", "List audio formats");
+      "Search YouTube or paste a URL. A browser cannot fetch YouTube audio directly, " +
+      "so a small local companion searches and lists the same audio sources Grayjay's YouTube plugin exposes — codec, bitrate, " +
+      "sample rate, size — and you choose. Start it with `npm run companion` (phone: `zsh companion/termux.zsh`). " +
+      "Uploads, models, separation and pitch need no companion."));
+
     const results = el("div");
-    listButton.onclick = async () => {
+    const formatsBox = el("div");
+
+    const listFormats = async (videoUrl: string) => {
+      if (!videoUrl) {
+        this.status = "Paste a YouTube URL first, or pick a search result above.";
+        this.renderStatus();
+        return;
+      }
       this.status = "Asking companion for audio formats…";
       this.renderStatus();
       try {
-        const { title, durationSec, formats } = await fetchYoutubeFormats(this.settings.companionUrl, urlInput.value.trim());
+        const { title, durationSec, formats } = await fetchYoutubeFormats(this.settings.companionUrl, videoUrl);
         this.status = `${title} (${durationSec.toFixed(0)}s): ${formats.length} audio formats. Higher bitrate = better separation input.`;
-        results.replaceChildren(this.formatTable(title, rankFormats(formats)));
+        formatsBox.replaceChildren(this.formatTable(title, rankFormats(formats)));
+        formatsBox.scrollIntoView({ block: "nearest" });
       } catch (err) {
         this.status = err instanceof Error ? err.message : String(err);
       }
       this.renderStatus();
     };
+
+    // 1) Search (bug #4: this was missing — only paste-URL existed).
+    section.append(el("h3", "", "Search YouTube"));
+    const searchInput = el("input");
+    searchInput.type = "search";
+    searchInput.placeholder = "Search YouTube (song, artist…)";
+    searchInput.setAttribute("aria-label", "Search YouTube");
+    searchInput.value = this.ytQuery;
+    const searchButton = el("button", "primary", "Search");
+    const runSearch = async () => {
+      const query = searchInput.value.trim();
+      this.ytQuery = query;
+      if (!query) {
+        this.status = "Type something to search YouTube for.";
+        this.renderStatus();
+        return;
+      }
+      searchButton.disabled = true;
+      this.status = `Searching YouTube for "${query}"…`;
+      this.renderStatus();
+      try {
+        this.ytResults = await searchYoutube(this.settings.companionUrl, query);
+        this.ytSearched = true;
+        this.status = this.ytResults.length
+          ? `${this.ytResults.length} result(s) for "${query}". Pick one to list its audio formats.`
+          : `No YouTube results for "${query}". Try different words, or paste a URL below.`;
+        results.replaceChildren(this.searchResultsList(listFormats));
+      } catch (err) {
+        this.ytResults = [];
+        this.ytSearched = true;
+        results.replaceChildren();
+        this.status = err instanceof Error ? err.message : String(err);
+      } finally {
+        searchButton.disabled = false;
+        this.renderStatus();
+      }
+    };
+    searchButton.onclick = () => void runSearch();
+    searchInput.onkeydown = (event) => {
+      if (event.key === "Enter") void runSearch();
+    };
+    const searchRow = el("div", "row");
+    searchRow.append(searchInput, searchButton);
+    section.append(searchRow);
+    if (this.ytSearched) results.append(this.searchResultsList(listFormats));
+    section.append(results);
+
+    // 2) Paste a URL directly (kept from before).
+    section.append(el("h3", "", "Or paste a YouTube URL"));
+    const urlInput = el("input");
+    urlInput.type = "url";
+    urlInput.placeholder = "https://www.youtube.com/watch?v=…";
+    urlInput.setAttribute("aria-label", "YouTube URL");
+    const listButton = el("button", "primary", "List audio formats");
+    listButton.onclick = () => void listFormats(urlInput.value.trim());
+    urlInput.onkeydown = (event) => {
+      if (event.key === "Enter") void listFormats(urlInput.value.trim());
+    };
     const row = el("div", "row");
     row.append(urlInput, listButton);
-    section.append(row, results);
+    section.append(row, formatsBox);
     return section;
+  }
+
+  private searchResultsList(onPick: (videoUrl: string) => Promise<void>): HTMLElement {
+    const list = el("div", "yt-results");
+    if (!this.ytResults.length) {
+      list.append(el("p", "meta", "No results to show."));
+      return list;
+    }
+    for (const result of this.ytResults) {
+      const card = el("div", "yt-result");
+      if (result.thumbnailUrl) {
+        const img = el("img", "yt-thumb");
+        img.src = result.thumbnailUrl;
+        img.alt = "";
+        img.loading = "lazy";
+        card.append(img);
+      }
+      const body = el("div", "yt-result-body");
+      body.append(el("div", "yt-result-title", result.title));
+      const meta = [result.channel, formatDuration(result.durationSec), formatViews(result.viewCount)]
+        .filter(Boolean).join(" · ");
+      if (meta) body.append(el("div", "meta", meta));
+      const pick = el("button", "", "List audio formats");
+      pick.onclick = () => void onPick(result.url);
+      body.append(pick);
+      card.append(body);
+      list.append(card);
+    }
+    return list;
   }
 
   private formatTable(title: string, formats: AudioFormatOption[]): HTMLElement {

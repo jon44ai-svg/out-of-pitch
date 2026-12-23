@@ -140,3 +140,18 @@ input[type="range"]::-moz-range-thumb {
   width: 22px; height: 22px; border-radius: 50%;
   background: var(--accent); border: 2px solid #1a1230;
 }
+
+/* Bug #4: YouTube search results. */
+.yt-results { display: grid; gap: 10px; margin: 12px 0; }
+.yt-result {
+  display: flex; gap: 12px; align-items: flex-start;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 12px; padding: 10px;
+}
+.yt-thumb { width: 120px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 8px; flex: none; }
+.yt-result-body { display: grid; gap: 6px; min-width: 0; }
+.yt-result-title { font-weight: 600; overflow-wrap: anywhere; }
+.yt-result-body button { justify-self: start; }
+@media (max-width: 480px) {
+  .yt-thumb { width: 96px; }
+}
