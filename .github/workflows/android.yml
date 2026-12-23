@@ -26,7 +26,7 @@ jobs:
         working-directory: src
         run: |
           ls android/app/src/main/java/com/jon/outofpitch/ dist/index.html || echo "::error::missing files $(ls android/app/src/main/java/com/jon/outofpitch/ 2>&1)"
-          npx cap sync android --verbose > /tmp/capsync.log 2>&1 || { echo "::error::capsync: $(tail -c 1500 /tmp/capsync.log | tr '\n' ' ')"; exit 1; }
+          npx cap sync android > /tmp/capsync.log 2>&1 || { echo "::error::capsync: $(tail -c 1500 /tmp/capsync.log | tr '\n' ' ')"; exit 1; }
           cat /tmp/capsync.log
       - name: Assemble debug APK
         working-directory: src/android
