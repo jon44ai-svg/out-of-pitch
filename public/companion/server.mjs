@@ -383,7 +383,10 @@ const server = createServer(async (req, res) => {
       try {
         const { readdir } = await import("node:fs/promises");
         await writeFile(join(dir, "input.wav"), wav);
-        await run(sep, ["--model_filename", model, "--output_dir", dir, "--output_format", "WAV", join(dir, "input.wav")]);
+        // audio-separator defaults model dir to /tmp (absent in Termux).
+        const modelDir = join(homedir(), ".cache", "out-of-pitch-companion", "models");
+        await mkdir(modelDir, { recursive: true });
+        await run(sep, ["--model_filename", model, "--model_file_dir", modelDir, "--output_dir", dir, "--output_format", "WAV", join(dir, "input.wav")]);
         const files = (await readdir(dir)).filter((f) => f.endsWith(".wav") && f !== "input.wav");
         const stems = [];
         for (const f of files) stems.push({ name: f.replace(/.*\(([^)]+)\).*/, "$1").toLowerCase(), wavBase64: (await readFile(join(dir, f))).toString("base64") });
