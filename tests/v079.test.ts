@@ -43,10 +43,17 @@ describe("progress heartbeat", () => {
   it("formats %, segment x/y, elapsed and ETA", () => {
     const text = formatSeparationProgress({
       label: "Separating", fraction: 0.25, elapsedSec: 60, segmentIndex: 2, segmentCount: 8,
+      etaSec: 180,
     });
-    expect(text).toBe("Separating · 25% · segment 2/8 · 60s elapsed · ~180s left");
+    expect(text).toBe("Separating · 25% · segment 2/8 · 1m 00s elapsed · ~3m 00s left");
     expect(formatSeparationProgress({ label: "Companion", fraction: null, elapsedSec: 5 }))
       .toBe("Companion · 5s elapsed");
+    // Bug #8: no finished segment yet -> say so, never invent an ETA
+    // from elapsed/fraction (which inflated ~39x per second at 2.5%).
+    expect(formatSeparationProgress({
+      label: "Separating", fraction: 0, elapsedSec: 90, segmentIndex: 0, segmentCount: 40,
+      etaSec: null,
+    })).toBe("Separating · 0% · segment 0/40 · 1m 30s elapsed · estimating time left…");
   });
 
   it("ticks every second even with no engine callbacks", () => {

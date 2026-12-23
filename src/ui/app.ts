@@ -19,7 +19,7 @@ import { currentCapabilities } from "../runtime/capabilities";
 import { confirmDialog, createFileButton, createPicker } from "./controls";
 import { APP_VERSION } from "../version";
 import { configureOrtThreads, loadOrt, ortCacheState } from "../engines/ort";
-import { separationLoadStatus, startProgressHeartbeat } from "./separationStatus";
+import { SegmentEtaEstimator, separationLoadStatus, startProgressHeartbeat } from "./separationStatus";
 import {
   DEFAULT_PERF_CONFIG, PERF_FIELDS, clampPerfValue, loadPerfConfig,
   type PerfConfig, type PerfModeConfig,
@@ -90,6 +90,13 @@ export class App {
   private ytSearched = false;
   private log: LogEntry[] = [];
   private separationStartedAt = 0;
+  // Engine-phase clock for the ETA estimator, separate from the total
+  // elapsed shown to Jon: loading/downloading before the engine starts
+  // must not inflate the first segment's measured duration, and the
+  // displayed elapsed must never reset to 0 when separation begins
+  // (bug #8: "time jumped so much").
+  private engineStartedAt = 0;
+  private etaEstimator = new SegmentEtaEstimator();
   private perfConfig: PerfConfig = DEFAULT_PERF_CONFIG;
   private checkpoint: CheckpointMeta | null = loadCheckpointMeta();
   // Latest known progress, rendered by the 1 s heartbeat between the
@@ -100,13 +107,21 @@ export class App {
   private startHeartbeat(label: string): void {
     this.stopHeartbeat?.();
     this.separationStartedAt = performance.now();
+    this.engineStartedAt = 0;
+    this.etaEstimator = new SegmentEtaEstimator();
     this.progress = { label, fraction: null, segmentIndex: 0, segmentCount: 0 };
     this.stopHeartbeat = startProgressHeartbeat(
-      () => ({
-        label: this.progress.label, fraction: this.progress.fraction,
-        segmentIndex: this.progress.segmentIndex, segmentCount: this.progress.segmentCount,
-        elapsedSec: (performance.now() - this.separationStartedAt) / 1000,
-      }),
+      () => {
+        const engineElapsedSec = this.engineStartedAt
+          ? (performance.now() - this.engineStartedAt) / 1000 : 0;
+        return {
+          label: this.progress.label,
+          fraction: this.etaEstimator.displayFraction(engineElapsedSec) ?? this.progress.fraction,
+          segmentIndex: this.progress.segmentIndex, segmentCount: this.progress.segmentCount,
+          elapsedSec: (performance.now() - this.separationStartedAt) / 1000,
+          etaSec: this.engineStartedAt ? this.etaEstimator.etaSec(engineElapsedSec) : undefined,
+        };
+      },
       (status) => { this.status = status; this.renderStatus(); },
     );
   }
@@ -595,7 +610,13 @@ export class App {
       if (!opts.resume) { await clearCheckpoint(); this.checkpoint = null; }
       this.progress.label =
         `Separating "${source.title}" with ${model.name} (${runHeaviness})…`;
-      this.separationStartedAt = performance.now();
+      // Bug #8: do not reset separationStartedAt here — the displayed
+      // elapsed used to jump back to 0 after the loading phase. The
+      // ETA estimator gets its own engine-phase baseline instead
+      // (resume: already-finished segments are the baseline, so the
+      // replay callback is not mistaken for instant segments).
+      this.engineStartedAt = performance.now();
+      this.etaEstimator.begin(opts.resume?.segmentIndex ?? 0, opts.resume?.segmentCount ?? 0);
       this.addLog("separation",
         `${opts.resume ? "resume" : "start"} ${model.name} heaviness=${runHeaviness} ` +
         `perf=${JSON.stringify(perf)} threads=${effectiveThreads} song="${source.title}"`);
@@ -605,6 +626,8 @@ export class App {
         if (detail) {
           this.progress.segmentIndex = detail.segmentIndex;
           this.progress.segmentCount = detail.segmentCount;
+          this.etaEstimator.observe(detail.segmentIndex, detail.segmentCount,
+            (performance.now() - this.engineStartedAt) / 1000);
         }
       }, this.abort.signal, {
         heaviness: runHeaviness, perf, resumeSegments,
@@ -620,7 +643,7 @@ export class App {
           saveCheckpointMeta(this.checkpoint);
         },
       });
-      this.addLog("separation", `done ${model.name} in ${((performance.now() - this.separationStartedAt) / 1000).toFixed(1)}s`);
+      this.addLog("separation", `done ${model.name} in ${((performance.now() - this.engineStartedAt) / 1000).toFixed(1)}s engine, ${((performance.now() - this.separationStartedAt) / 1000).toFixed(1)}s total`);
       await clearCheckpoint(); this.checkpoint = null;
       this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, muted: false, detached: false, rendered: null }));
       this.status = `Stems ready: ${stems.map((s) => s.name).join(", ")}. Pitch each one below.`;
