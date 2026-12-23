@@ -200,16 +200,6 @@ export class App {
         this.render();
       };
       header.append(install);
-    } else if (!window.matchMedia("(display-mode: standalone)").matches) {
-      // Firefox (and Safari) never fire beforeinstallprompt: installation is
-      // menu-driven. Firefox Android offers Install/Add to Home screen when
-      // the manifest has name, display != browser, and a >=192px icon —
-      // all satisfied — and opens the app standalone (badged shortcut,
-      // not a WebAPK; only Chrome/Samsung produce WebAPKs).
-      const isFirefox = /firefox/i.test(navigator.userAgent);
-      header.append(el("p", "meta", isFirefox
-        ? "Install in Firefox: menu ⋮ → Install / Add app to Home screen (opens standalone; Firefox creates a badged shortcut, not a WebAPK like Chrome)."
-        : "Install: browser menu → Install app / Add to Home screen."));
     }
     const nav = el("nav", "tabs");
     (["studio", "library", "youtube", "settings"] as View[]).forEach((view) => {
