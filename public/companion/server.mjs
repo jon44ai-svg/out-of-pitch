@@ -24,6 +24,7 @@ import { createServer } from "node:http";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { constants } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -337,12 +338,27 @@ async function runScnetSeparation(modelFile, wavBuffer, heaviness) {
   }
 }
 
+export const COMPANION_VERSION = (() => {
+  try { return readFileSync(join(dirname(fileURLToPath(import.meta.url)), "VERSION"), "utf8").trim(); }
+  catch { return "unknown"; }
+})();
+export async function checkForUpdate(fetchImpl = fetch) {
+  try {
+    const r = await fetchImpl("https://raw.githubusercontent.com/jon44ai-svg/out-of-pitch/main/package.json");
+    const latest = (await r.json()).version;
+    return { current: COMPANION_VERSION, latest, updateAvailable: latest !== COMPANION_VERSION,
+      updateCommand: "UPDATE=1 zsh ~/companion-termux.zsh" };
+  } catch (e) { return { current: COMPANION_VERSION, latest: null, updateAvailable: false, error: String(e) }; }
+}
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, `http://localhost:${PORT}`);
   try {
     if (req.method === "OPTIONS") { cors(res); res.writeHead(204); return res.end(); }
     if (url.pathname === "/health") {
-      return json(res, 200, { ok: true, service: "out-of-pitch-companion", grayjayPluginConfig: GRAYJAY_YT_CONFIG });
+      return json(res, 200, { ok: true, service: "out-of-pitch-companion", version: COMPANION_VERSION, grayjayPluginConfig: GRAYJAY_YT_CONFIG });
+    }
+    if (url.pathname === "/update-check") {
+      return json(res, 200, await checkForUpdate());
     }
     if (url.pathname === "/capabilities") {
       const [sep, scnetPython] = await Promise.all([findAudioSeparator(), findScnetPython()]);
@@ -351,7 +367,7 @@ const server = createServer(async (req, res) => {
         sep && "audio-separator (native)",
       ].filter(Boolean);
       return json(res, 200, {
-        ok: true, youtube: true, suggest: true,
+        ok: true, version: COMPANION_VERSION, youtube: true, suggest: true,
         separation: engines.length > 0,
         separationEngine: engines.join(" + ") || null,
         scnet: !!scnetPython,

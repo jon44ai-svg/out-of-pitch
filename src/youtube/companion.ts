@@ -138,7 +138,7 @@ export async function fetchSuggestions(companionUrl: string, query: string): Pro
 }
 
 export interface CompanionCapabilities {
-  ok: boolean; youtube: boolean; separation: boolean;
+  ok: boolean; version?: string; youtube: boolean; separation: boolean;
   separationEngine: string | null; hint: string | null;
   /** Bug #7: SCNet runs natively in the companion (onnxruntime, incl.
    *  Android Termux); audioSeparator is the separate torch-based path. */

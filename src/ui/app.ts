@@ -1161,7 +1161,7 @@ export class App {
               try {
                 const caps = await fetchCapabilities(this.settings.companionUrl);
                 this.status = caps.separation
-                  ? `Companion separation ready (${caps.separationEngine}).`
+                  ? `Companion v${caps.version ?? "?"} separation ready (${caps.separationEngine}).`
                   : `Companion reachable but native separation not installed. ${caps.hint ?? ""}`;
               } catch { this.status = "Companion not reachable — start it, or switch back to This device."; }
             }

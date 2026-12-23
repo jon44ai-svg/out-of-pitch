@@ -24,7 +24,10 @@ jobs:
         run: npm run build
       - name: Sync Capacitor
         working-directory: src
-        run: npx cap sync android
+        run: |
+          ls android/app/src/main/java/com/jon/outofpitch/ dist/index.html
+          npx cap doctor android || true
+          npx cap sync android --verbose
       - name: Assemble debug APK
         working-directory: src/android
         run: ./gradlew assembleDebug
