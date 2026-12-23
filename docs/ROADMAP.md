@@ -1,0 +1,32 @@
+# out-of-pitch roadmap — Jon's ranking
+
+Ranked by Jon 2026-12-24 00:20 IST (drag-reranked from Quill's proposed
+order; Jon's order is the source of truth). Shipped since the ranking
+was proposed: **music player** (v0.7.13 — seek, pause/stop, -10s/+10s,
+loop, Original/Stems preview, Songs-tab Preview, Media Session so the
+phone's music player / lock-screen controls stay in sync) and
+**APK auto-release** (v0.7.12 — every version published to GitHub
+Releases as `out-of-pitch-v<version>.apk`).
+
+| # | Feature | Notes |
+|---|---|---|
+| 1 | Worker-thread separation | Move inference off the main thread; UI stays responsive, honest progress (see `docs/research/worker-plan.md`) |
+| 2 | Native ORT in APK | Capacitor + onnxruntime-android tensor bridge, A/B timing vs companion; arm64-only ABI filter to shrink the APK |
+| 3 | Quality tier: RoFormer / HTDemucs | Companion-side precision tier; license flags in `docs/research/model-catalog.md` (HTDemucs weights scientific-only, BS-RoFormer viperx unlicensed) |
+| 4 | Waveform + loop region | Per-stem waveforms, loop a section (wavesurfer.js pattern) |
+| 5 | Project save/load | Song + stems + mixer settings persisted and restorable |
+| 6 | Companion auto-discovery / embedded | Find the localhost companion without manual URL; longer term embed it (APK) |
+| 7 | Key/BPM, auto-transpose, tempo | Detect key/tempo, transpose stems to a target key, tempo change |
+| 8 | MDX variants + KARA_2 | Inst_HQ_3 / Kim_Vocal_2 via existing MDX engine; KARA_2 lead/backing split |
+| 9 | Real-time pitch preview | Hear pitch changes while dragging, not only on release |
+| 10 | Rubber Band pitch | Replace phase vocoder; GPL/commercial license decision required |
+| 11 | Batch queue | Queue multiple songs/models, progress + ETA per item |
+| 12 | Solo/pan/EQ mixer | Per-stem solo, pan, EQ on top of mute/detach/gain |
+| 13 | Model A/B + ensemble | Compare models on the same song; ensemble/average stems |
+| 14 | ZIP/share export | All stems + mix as one ZIP, Android share sheet |
+| 15 | Lyrics karaoke | Synced lyrics over the vocal stem |
+| 16 | Voice conversion | RVC / Seed-VC tier (companion; license flags apply) |
+| 17 | Cleanup models | Denoise / de-reverb / declip models in the catalog |
+| 18 | Storage manager | See and reclaim OPFS space: songs, stems, models, checkpoints |
+| 19 | Cloud sync | Projects/settings across devices (BYOK keys never synced) |
+| 20 | Shortcuts / MIDI | Keyboard shortcuts, MIDI controller mapping for the mixer |
