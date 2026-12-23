@@ -48,3 +48,12 @@ describe("download-speed regression: chunked yt-dlp, not throttled proxy", () =>
     expect(client).not.toContain("/youtube/download?url=");
   });
 });
+
+describe("companion update regression: curl resume vs GitHub tarball", () => {
+  it("termux script never uses curl -C - (error 33 loop, 2026-12-23)", () => {
+    const script = read("companion/termux.zsh").split("\n")
+      .filter((l) => !l.trim().startsWith("#")).join("\n");
+    expect(script).not.toMatch(/curl[^|]*\s-C\s+-/);
+    expect(script).toContain("TARBALL.part");
+  });
+});

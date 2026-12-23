@@ -91,10 +91,15 @@ log "Step 4/5: out-of-pitch code"
 if [[ -f "$APP_DIR/companion/server.mjs" && -z "${UPDATE:-}" ]]; then
   ok "already downloaded at $APP_DIR (UPDATE=1 to refresh)"
 else
-  # -C - resumes a partial download; --retry covers flaky connections.
-  retry 5 curl -fL --retry 5 --retry-all-errors --retry-delay 2 -C - \
-      -o "$TARBALL" "$REPO_URL" \
-    || die "tarball download failed — partial file kept at $TARBALL, re-run to resume."
+  # GitHub's tarball redirect does NOT support byte ranges, so curl -C -
+  # resume fails with error 33 in a retry loop (Jon, 2026-12-23). Download
+  # fresh each attempt instead; the tarball is small and retries cover
+  # flaky connections. Any stale partial from an older script is removed.
+  rm -f "$TARBALL.part"
+  retry 5 curl -fL --retry 3 --retry-all-errors --retry-delay 2 \
+      -o "$TARBALL.part" "$REPO_URL" \
+    || die "tarball download failed — check network, then re-run (setup steps are cached)."
+  mv "$TARBALL.part" "$TARBALL"
   # Extract beside the live copy, then swap, so a kill mid-extract never
   # leaves a half-written app dir.
   rm -rf "$APP_DIR.new"
