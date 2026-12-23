@@ -193,7 +193,7 @@ export class App {
     const header = el("header", "app-header");
     header.append(el("h1", "", "out-of-pitch"), el("p", "tagline", "models · stems · pitch — local in your browser"));
     if (this.installPrompt) {
-      const install = el("button", "primary", "Install app");
+      const install = el("button", "primary install-btn", "Install app");
       install.onclick = async () => {
         await this.installPrompt?.prompt();
         this.installPrompt = null;
