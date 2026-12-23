@@ -80,10 +80,11 @@ export async function fetchYoutubeFormats(companionUrl: string, videoUrl: string
 /** Download the chosen format through the companion (it proxies the media URL). */
 export async function downloadYoutubeAudio(
   companionUrl: string,
+  videoUrl: string,
   format: AudioFormatOption,
   onProgress: (doneBytes: number, totalBytes: number) => void,
 ): Promise<Blob> {
-  const endpoint = `${companionUrl.replace(/\/$/, "")}/youtube/download?url=${encodeURIComponent(format.url)}`;
+  const endpoint = `${companionUrl.replace(/\/$/, "")}/youtube/download?video=${encodeURIComponent(videoUrl)}&format=${encodeURIComponent(format.id)}`;
   const response = await fetch(endpoint);
   if (!response.ok || !response.body) throw new Error(`Audio download failed (HTTP ${response.status}).`);
   const reader = response.body.getReader();

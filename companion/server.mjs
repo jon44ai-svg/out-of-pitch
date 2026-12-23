@@ -21,7 +21,7 @@
  * Requires: yt-dlp on PATH for v1 format listing.
  */
 import { createServer } from "node:http";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 
@@ -126,6 +126,26 @@ async function proxyDownload(req, res, targetUrl) {
   res.end();
 }
 
+/**
+ * Stream the chosen format through yt-dlp itself. A plain fetch() proxy of
+ * the googlevideo URL gets throttled to ~playback speed by YouTube
+ * (observed ~15-50 KiB/s on Jon's phone); yt-dlp's --http-chunk-size
+ * downloads in 1 MiB range chunks, which resets the throttle each chunk.
+ */
+function streamYtDlpDownload(res, videoUrl, formatId) {
+  cors(res);
+  res.writeHead(200, { "Content-Type": "application/octet-stream" });
+  const child = spawn("yt-dlp", [
+    "--no-playlist", "--no-warnings", "--no-progress",
+    "--http-chunk-size", "1M",
+    "-f", formatId, "-o", "-", videoUrl,
+  ]);
+  child.stdout.pipe(res);
+  child.stderr.on("data", (d) => console.error("yt-dlp:", String(d).slice(0, 300)));
+  child.on("error", () => res.destroy());
+  res.on("close", () => child.kill());
+}
+
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, `http://localhost:${PORT}`);
   try {
@@ -146,8 +166,11 @@ const server = createServer(async (req, res) => {
       return json(res, 200, await youtubeFormats(videoUrl));
     }
     if (url.pathname === "/youtube/download") {
+      const video = url.searchParams.get("video");
+      const format = url.searchParams.get("format");
+      if (video && format) return streamYtDlpDownload(res, video, format);
       const target = url.searchParams.get("url");
-      if (!target) return json(res, 400, { error: "Missing ?url=" });
+      if (!target) return json(res, 400, { error: "Missing ?video=&format= (or legacy ?url=)" });
       return await proxyDownload(req, res, target);
     }
     return json(res, 404, { error: "Not found" });

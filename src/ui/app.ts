@@ -647,7 +647,7 @@ export class App {
       try {
         const { title, durationSec, formats } = await fetchYoutubeFormats(this.settings.companionUrl, videoUrl);
         this.status = `${title} (${durationSec.toFixed(0)}s): ${formats.length} audio formats. Higher bitrate = better separation input.`;
-        formatsBox.replaceChildren(this.formatTable(title, rankFormats(formats)));
+        formatsBox.replaceChildren(this.formatTable(title, videoUrl, rankFormats(formats)));
         formatsBox.scrollIntoView({ block: "nearest" });
       } catch (err) {
         this.status = err instanceof Error ? err.message : String(err);
@@ -747,7 +747,7 @@ export class App {
     return list;
   }
 
-  private formatTable(title: string, formats: AudioFormatOption[]): HTMLElement {
+  private formatTable(title: string, videoUrl: string, formats: AudioFormatOption[]): HTMLElement {
     const table = el("table", "formats");
     const head = el("tr");
     ["Codec", "Container", "Bitrate", "Sample rate", "Size", "Language", ""].forEach((h) => head.append(el("th", "", h)));
@@ -767,8 +767,12 @@ export class App {
         this.status = `Downloading ${format.codec} ${format.bitrateKbps} kbps…`;
         this.renderStatus();
         try {
-          const blob = await downloadYoutubeAudio(this.settings.companionUrl, format, (done, total) => {
-            this.status = `Downloading audio… ${sizeLabel(done)}${total ? ` / ${sizeLabel(total)}` : ""}`;
+          const startedAt = performance.now();
+          const blob = await downloadYoutubeAudio(this.settings.companionUrl, videoUrl, format, (done, total) => {
+            const secs = Math.max(0.1, (performance.now() - startedAt) / 1000);
+            const rate = done / secs;
+            const eta = total > done && rate > 0 ? ` · ~${Math.ceil((total - done) / rate)}s left` : "";
+            this.status = `Downloading audio… ${sizeLabel(done)}${total ? ` / ${sizeLabel(total)}` : ""} · ${sizeLabel(rate)}/s${eta}`;
             this.renderStatus();
           });
           await this.saveAndSelect(blob, title,
@@ -787,7 +791,9 @@ export class App {
       row.append(cell);
       table.append(row);
     }
-    return table;
+    const wrap = el("div", "formats-wrap");
+    wrap.append(table);
+    return wrap;
   }
 
   // ---------- Settings ----------

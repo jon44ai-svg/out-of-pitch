@@ -62,8 +62,10 @@ a { color: var(--accent); align-self: center; }
 .stem-row strong { min-width: 130px; text-transform: capitalize; }
 .stem-row input[type="range"] { flex: 1; min-width: 120px; padding: 0; }
 .pitch-label { min-width: 52px; font-variant-numeric: tabular-nums; }
-table.formats { width: 100%; border-collapse: collapse; margin-top: 12px; }
-table.formats th, table.formats td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); }
+.formats-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+table.formats { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 0.95rem; }
+table.formats td button { white-space: nowrap; padding: 8px 12px; }
+table.formats th, table.formats td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); white-space: nowrap; }
 
 @media (max-width: 480px) {
   #app { padding: 12px; }
@@ -154,4 +156,11 @@ input[type="range"]::-moz-range-thumb {
 .yt-result-body button { justify-self: start; }
 @media (max-width: 480px) {
   .yt-thumb { width: 96px; }
+}
+
+@media (max-width: 640px) {
+  /* Drop Container + Language columns on phones; codec/bitrate/size stay. */
+  table.formats th:nth-child(2), table.formats td:nth-child(2),
+  table.formats th:nth-child(6), table.formats td:nth-child(6) { display: none; }
+  table.formats { font-size: 0.9rem; }
 }
