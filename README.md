@@ -1,0 +1,81 @@
+# out-of-pitch
+
+PWA for managing audio models, separating music into stems, and pitch-shifting
+each stem independently. Everything runs locally in the browser except the
+YouTube source, which goes through a small local companion (see below).
+
+**Live:** https://jon44ai-svg.github.io/out-of-pitch/ (GitHub Pages, deployed by Actions on every push to `main`)
+
+## What it does (v0.1)
+
+- **Studio** — upload a music file, pick a separation model, separate into
+  stems, then pitch (−12…+12 st) and gain each stem, play them together,
+  export stem/mix WAVs.
+- **Model library** — search/filter the catalog by task, see exact download
+  sizes and licenses, download with progress + sha256 verification into OPFS,
+  delete, and choose the active model per task (separation, voice conversion,
+  pitch DSP, generation, prompt isolation).
+- **CSV import** — import your own model list (`public/models.csv` is the
+  bundled one; format documented in `src/catalog/csv.ts`). Download policy in
+  Settings: ask first (with total size), download automatically, or never.
+- **YouTube source** — paste a URL, the companion lists audio formats
+  (codec/container/bitrate/sample rate/size, original language first), you
+  choose the bitrate, it downloads and lands in the Studio. Higher bitrate =
+  better separation input.
+- **PWA** — installable, offline app shell; models persist in OPFS.
+
+## Runnable today vs catalogued
+
+Runnable in-browser now (ONNX Runtime Web, WebGPU→WASM, engines ported from
+Jon's Grayjay fork): **Spleeter 2-stem fp16** (37.5 MiB, MIT) and
+**UVR MDX-Net Voc_FT** (63.7 MiB). The rest of the catalog — BS-RoFormer,
+Mel-Band RoFormer, HTDemucs, SAM Audio, RVC, Seed-VC, So-VITS-SVC, Rubber
+Band, Stable Audio, AudioLDM — is managed/listed with verified sizes and
+licenses where known; see `docs/research/model-catalog.md` for which are
+browser-feasible, companion-only, or catalog-only, and the license red flags
+(HTDemucs weights are *not* MIT; BS-RoFormer viperx is unlicensed;
+Rubber Band is GPL/commercial). Pitch shifting currently uses a built-in
+phase vocoder (`src/audio/pitch.ts`, unit-tested) until the Rubber Band
+license decision is made.
+
+## YouTube companion
+
+A browser cannot fetch YouTube audio directly (CORS, forbidden headers,
+signature deciphering, PO tokens) — that's why Grayjay runs its YouTube
+plugin in a native host. This repo mirrors that split: the PWA depends on
+outside code **only for YouTube**, via `companion/server.mjs` on localhost.
+
+```bash
+npm run companion   # http://localhost:8787, needs yt-dlp on PATH (v1)
+```
+
+v1 lists/downloads formats via yt-dlp behind the API the Grayjay-plugin host
+will expose; v2 fetches Grayjay's `YoutubeScript.js` at runtime (AGPL — never
+vendored) and runs it with bridge shims. Design + evidence:
+`docs/research/grayjay-youtube-source.md`.
+
+## Develop
+
+```bash
+npm ci
+npm run dev        # Vite dev server
+npm test           # vitest (catalog CSV, STFT round-trip, pitch shift)
+npm run build      # typecheck + production build
+```
+
+CI (`.github/workflows/ci.yml`) runs typecheck + tests + build on push/PR;
+`.github/workflows/deploy.yml` deploys to GitHub Pages on push to `main`.
+
+## Layout
+
+```
+src/catalog/    CSV parsing, merge, search
+src/storage/    OPFS model store, settings, active-model-per-task
+src/audio/      decode/resample, WAV encode, STFT/FFT, phase-vocoder pitch
+src/engines/    separation engine contract + Spleeter/MDX (ONNX Runtime Web)
+src/youtube/    companion client + format ranking
+src/ui/         Studio / Library / YouTube / Settings views
+companion/      localhost YouTube source server
+public/models.csv  bundled model catalog (import your own in the Library)
+docs/research/  model catalog + Grayjay YouTube source research
+```
