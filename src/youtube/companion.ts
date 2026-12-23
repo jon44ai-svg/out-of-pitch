@@ -126,3 +126,13 @@ export function formatViews(viewCount: number | undefined): string {
   if (viewCount >= 1_000) return `${(viewCount / 1_000).toFixed(1)}K views`;
   return `${viewCount} views`;
 }
+
+/** YouTube search autocomplete via the companion (debounce in the UI). */
+export async function fetchSuggestions(companionUrl: string, query: string): Promise<string[]> {
+  if (!query.trim()) return [];
+  const data = await companionJson<{ suggestions: string[] }>(
+    companionUrl,
+    `/youtube/suggest?q=${encodeURIComponent(query.trim())}`,
+  );
+  return data.suggestions ?? [];
+}

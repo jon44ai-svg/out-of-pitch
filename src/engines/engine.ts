@@ -2,6 +2,12 @@ import type { AudioModel, Stem } from "../types";
 import type { ModelStore } from "../storage/modelStore";
 
 /** Separation engine contract. New models implement this; UI never knows internals. */
+export interface SeparateOptions {
+  /** eco: half overlap + yield to UI between segments (phone stays usable);
+   *  balanced: default; max: full overlap, no yielding. */
+  heaviness?: "eco" | "balanced" | "max";
+}
+
 export interface SeparationEngine {
   readonly modelId: string;
   separate(
@@ -9,6 +15,7 @@ export interface SeparationEngine {
     sampleRate: number,
     onProgress: (fraction: number) => void,
     signal?: AbortSignal,
+    options?: SeparateOptions,
   ): Promise<Stem[]>;
   dispose(): Promise<void>;
 }
@@ -33,12 +40,15 @@ export abstract class SegmentedEngine implements SeparationEngine {
     sampleRate: number,
     onProgress: (fraction: number) => void,
     signal?: AbortSignal,
+    options?: SeparateOptions,
   ): Promise<Stem[]> {
+    const heaviness = options?.heaviness ?? "balanced";
+    const overlap = heaviness === "eco" ? Math.floor(this.overlapSamples / 2) : this.overlapSamples;
     const frames = stereoPcm.length / 2;
     if (frames === 0) throw new Error("No audio to separate.");
     const outputs = new Map<string, Float32Array>();
     const weight = new Float32Array(frames);
-    const step = Math.max(sampleRate, this.segmentSamples - this.overlapSamples);
+    const step = Math.max(sampleRate, this.segmentSamples - overlap);
     const segmentCount = Math.max(1, Math.ceil(frames / step));
     let segmentIndex = 0;
     for (let start = 0; start < frames; start += step) {
@@ -51,9 +61,9 @@ export abstract class SegmentedEngine implements SeparationEngine {
         const target = outputs.get(name)!;
         for (let i = 0; i < end - start; i++) {
           let w = 1;
-          if (start > 0 && i < this.overlapSamples) w = Math.min(w, i / this.overlapSamples);
-          if (end < frames && i >= end - start - this.overlapSamples) {
-            w = Math.min(w, (end - start - i) / this.overlapSamples);
+          if (start > 0 && i < overlap) w = Math.min(w, i / overlap);
+          if (end < frames && i >= end - start - overlap) {
+            w = Math.min(w, (end - start - i) / overlap);
           }
           const pos = start + i;
           target[pos * 2] += pcm[i * 2] * w;
@@ -63,6 +73,8 @@ export abstract class SegmentedEngine implements SeparationEngine {
       }
       segmentIndex++;
       onProgress(Math.min(1, segmentIndex / segmentCount));
+      // Eco/balanced yield so the phone UI stays responsive during generation.
+      if (heaviness !== "max") await new Promise((r) => setTimeout(r, heaviness === "eco" ? 30 : 0));
       if (end >= frames) break;
     }
     onProgress(1);

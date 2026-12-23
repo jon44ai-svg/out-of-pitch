@@ -10,10 +10,31 @@ import { totalSizeBytes } from "../types";
 
 export type DownloadPolicy = "ask" | "always" | "never";
 
+export type Heaviness = "eco" | "balanced" | "max";
+export type ExportFormat = "wav" | "mp3" | "m4a" | "opus";
+
 export interface Settings {
   downloadPolicy: DownloadPolicy;
   companionUrl: string;
+  /** How hard separation may push the phone: eco yields + smaller overlap. */
+  heaviness: Heaviness;
+  exportFormat: ExportFormat;
+  accent: string;
+  animations: boolean;
+  visualizer: boolean;
+  showResourceMonitor: boolean;
 }
+
+export const DEFAULT_SETTINGS: Settings = {
+  downloadPolicy: "ask",
+  companionUrl: "http://localhost:8787",
+  heaviness: "balanced",
+  exportFormat: "wav",
+  accent: "#b18cff",
+  animations: true,
+  visualizer: true,
+  showResourceMonitor: true,
+};
 
 const SETTINGS_KEY = "out-of-pitch:settings";
 const ACTIVE_KEY = "out-of-pitch:active-models";
@@ -22,9 +43,9 @@ const IMPORTED_KEY = "out-of-pitch:imported-csv";
 export function loadSettings(): Settings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
-    if (raw) return { downloadPolicy: "ask", companionUrl: "http://localhost:8787", ...JSON.parse(raw) };
+    if (raw) return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
   } catch { /* corrupted settings fall back to defaults */ }
-  return { downloadPolicy: "ask", companionUrl: "http://localhost:8787" };
+  return { ...DEFAULT_SETTINGS };
 }
 
 export function saveSettings(settings: Settings): void {

@@ -13,21 +13,26 @@ import {
 } from "../storage/audioLibrary";
 import {
   downloadYoutubeAudio, fetchYoutubeFormats, formatDuration, formatViews,
-  rankFormats, searchYoutube, type YoutubeSearchResult,
+  fetchSuggestions, rankFormats, searchYoutube, type YoutubeSearchResult,
 } from "../youtube/companion";
 import { currentCapabilities } from "../runtime/capabilities";
 import { confirmDialog, createFileButton, createPicker } from "./controls";
 import { APP_VERSION } from "../version";
 
-type View = "studio" | "library" | "youtube" | "settings";
+type View = "studio" | "songs" | "library" | "youtube" | "settings";
 
 interface StemState {
   stem: Stem;
   semitones: number;
   gain: number;
   muted: boolean;
+  /** Detached stems stay visible but are excluded from play + mix export. */
+  detached: boolean;
   rendered: Float32Array | null;
 }
+
+interface LogEntry { at: string; section: string; message: string; }
+const LOG_SECTIONS = ["app", "separation", "download", "youtube", "settings", "errors"] as const;
 
 const TASK_LABELS: Record<ModelTask, string> = {
   separation: "Stem separation",
@@ -72,6 +77,13 @@ export class App {
   private ytQuery = "";
   private ytResults: YoutubeSearchResult[] = [];
   private ytSearched = false;
+  private log: LogEntry[] = [];
+  private separationStartedAt = 0;
+
+  private addLog(section: string, message: string): void {
+    this.log.push({ at: new Date().toISOString(), section, message });
+    if (this.log.length > 500) this.log.shift();
+  }
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -237,6 +249,8 @@ export class App {
   }
 
   private render(): void {
+    document.documentElement.style.setProperty("--accent", this.settings.accent);
+    document.documentElement.classList.toggle("no-anim", !this.settings.animations);
     this.root.replaceChildren();
     const header = el("header", "app-header");
     header.append(el("h1", "", "out-of-pitch"), el("p", "tagline", `models · stems · pitch — local in your browser · v${APP_VERSION}`));
@@ -250,13 +264,15 @@ export class App {
       header.append(install);
     }
     const nav = el("nav", "tabs");
-    (["studio", "library", "youtube", "settings"] as View[]).forEach((view) => {
-      const button = el("button", view === this.view ? "tab active" : "tab", view === "youtube" ? "YouTube" : view[0].toUpperCase() + view.slice(1));
+    const labels: Record<View, string> = { studio: "Studio", songs: "Songs", library: "Models", youtube: "YouTube", settings: "Settings" };
+    (["studio", "songs", "library", "youtube", "settings"] as View[]).forEach((view) => {
+      const button = el("button", view === this.view ? "tab active" : "tab", labels[view]);
       button.onclick = () => { this.view = view; this.render(); };
       nav.append(button);
     });
     const main = el("main");
     if (this.view === "studio") main.append(this.studioView());
+    if (this.view === "songs") main.append(this.songsView());
     if (this.view === "library") main.append(this.libraryView());
     if (this.view === "youtube") main.append(this.youtubeView());
     if (this.view === "settings") main.append(this.settingsView());
@@ -443,11 +459,16 @@ export class App {
       this.status = `Separating "${source.title}" with ${model.name}… (first run also downloads ONNX Runtime)`;
       this.render();
       engine = await ENGINE_FACTORIES[model.engine](model, this.store);
+      this.separationStartedAt = performance.now();
+      this.addLog("separation", `start ${model.name} heaviness=${this.settings.heaviness} song="${source.title}"`);
       const stems = await engine.separate(source.pcm, source.sampleRate, (fraction) => {
-        this.status = `Separating with ${model.name}… ${Math.round(fraction * 100)}%`;
+        const elapsed = (performance.now() - this.separationStartedAt) / 1000;
+        const eta = fraction > 0.02 ? ` · ~${Math.ceil(elapsed / fraction - elapsed)}s left` : "";
+        this.status = `Separating with ${model.name} (${this.settings.heaviness})… ${Math.round(fraction * 100)}% · ${elapsed.toFixed(0)}s${eta}`;
         this.renderStatus();
-      }, this.abort.signal);
-      this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, muted: false, rendered: null }));
+      }, this.abort.signal, { heaviness: this.settings.heaviness });
+      this.addLog("separation", `done ${model.name} in ${((performance.now() - this.separationStartedAt) / 1000).toFixed(1)}s`);
+      this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, muted: false, detached: false, rendered: null }));
       this.status = `Stems ready: ${stems.map((s) => s.name).join(", ")}. Pitch each one below.`;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -468,7 +489,9 @@ export class App {
 
   private stemMixer(): HTMLElement {
     const wrap = el("div", "mixer");
-    wrap.append(el("h3", "", "Stems"));
+    wrap.append(el("h3", "", "Stems — visual DJ mixer"));
+    if (this.settings.visualizer) wrap.append(this.visualizer());
+    if (this.settings.showResourceMonitor) wrap.append(this.resourceMonitor());
     for (const state of this.stems) {
       const row = el("div", "stem-row");
       row.append(el("strong", "", state.stem.name));
@@ -492,12 +515,17 @@ export class App {
       gain.oninput = () => { state.gain = Number(gain.value) / 100; };
       const mute = el("button", "", state.muted ? "Unmute" : "Mute");
       mute.onclick = () => { state.muted = !state.muted; this.render(); };
-      const exportStem = el("button", "", "Export WAV");
-      exportStem.onclick = () => {
-        const pcm = this.renderStem(state);
-        downloadBlob(encodeWav(pcm, state.stem.sampleRate), `${state.stem.name}${state.semitones ? `_${state.semitones}st` : ""}.wav`);
-      };
-      row.append(el("label", "", "pitch"), pitch, pitchLabel, el("label", "", "gain"), gain, mute, exportStem);
+      const detach = el("button", "", state.detached ? "Attach" : "Detach");
+      detach.title = "Detached stems are excluded from play and mix export";
+      detach.onclick = () => { state.detached = !state.detached; this.render(); };
+      const reset = el("button", "", "Reset");
+      reset.title = "Reset pitch and gain for this stem";
+      reset.onclick = () => { state.semitones = 0; state.gain = 1; state.muted = false; state.rendered = null; this.render(); };
+      const exportStem = el("button", "", `Export ${this.settings.exportFormat.toUpperCase()}`);
+      exportStem.onclick = () => void this.exportPcm(this.renderStem(state), state.stem.sampleRate,
+        `${state.stem.name}${state.semitones ? `_${state.semitones}st` : ""}`);
+      if (state.detached) row.classList.add("detached");
+      row.append(el("label", "", "pitch"), pitch, pitchLabel, el("label", "", "gain"), gain, mute, detach, reset, exportStem);
       wrap.append(row);
     }
     const controls = el("div", "row");
@@ -505,18 +533,40 @@ export class App {
     play.onclick = () => void this.playStems();
     const stop = el("button", "", "Stop");
     stop.onclick = () => this.stopStems();
-    const exportMix = el("button", "", "Export mix WAV");
+    const resetAll = el("button", "", "Reset all sliders");
+    resetAll.onclick = () => {
+      for (const st of this.stems) { st.semitones = 0; st.gain = 1; st.muted = false; st.detached = false; st.rendered = null; }
+      this.render();
+    };
+    const exportMix = el("button", "", `Export mix ${this.settings.exportFormat.toUpperCase()}`);
     exportMix.onclick = () => {
       const frames = this.stems[0].stem.pcm.length;
       const mix = new Float32Array(frames);
       for (const state of this.stems) {
-        if (state.muted) continue;
+        if (state.muted || state.detached) continue;
         const pcm = this.renderStem(state);
         for (let i = 0; i < frames; i++) mix[i] += pcm[i] * state.gain;
       }
-      downloadBlob(encodeWav(mix, this.stems[0].stem.sampleRate), "mix.wav");
+      void this.exportPcm(mix, this.stems[0].stem.sampleRate, "mix");
     };
-    controls.append(play, stop, exportMix);
+    const presetOut = el("button", "", "Export preset");
+    presetOut.onclick = () => {
+      const preset = { app: "out-of-pitch-preset", version: 1, stems: this.stems.map((st) => ({
+        name: st.stem.name, semitones: st.semitones, gain: st.gain, muted: st.muted, detached: st.detached })) };
+      downloadBlob(new Blob([JSON.stringify(preset, null, 2)], { type: "application/json" }), "out-of-pitch-preset.json");
+    };
+    const presetIn = createFileButton({ label: "Import preset…", accept: ".json,application/json", onFile: async (file) => {
+      try {
+        const preset = JSON.parse(await file.text());
+        for (const saved of preset.stems ?? []) {
+          const st = this.stems.find((x) => x.stem.name === saved.name);
+          if (st) { st.semitones = saved.semitones ?? 0; st.gain = saved.gain ?? 1; st.muted = !!saved.muted; st.detached = !!saved.detached; st.rendered = null; }
+        }
+        this.status = "Preset applied.";
+      } catch { this.status = "Preset import failed: not a valid preset JSON."; }
+      this.render();
+    }});
+    controls.append(play, stop, resetAll, exportMix, presetOut, presetIn);
     wrap.append(controls);
     return wrap;
   }
@@ -534,7 +584,7 @@ export class App {
     await this.audioCtx.resume();
     const startAt = this.audioCtx.currentTime + 0.1;
     for (const state of this.stems) {
-      if (state.muted) continue;
+      if (state.muted || state.detached) continue;
       const pcm = this.renderStem(state);
       const frames = pcm.length / 2;
       const buffer = this.audioCtx.createBuffer(2, frames, state.stem.sampleRate);
@@ -555,6 +605,117 @@ export class App {
   private stopStems(): void {
     for (const node of this.playing) { try { node.stop(); } catch { /* already stopped */ } }
     this.playing = [];
+  }
+
+
+  // ---------- Songs (audio library, separate from Models) ----------
+  private songsView(): HTMLElement {
+    const section = el("section", "card");
+    section.append(el("h2", "", "Audio library"));
+    section.append(el("p", "meta", `${this.songs.length} saved song(s) on this device. Separate from the model library.`));
+    const search = el("input"); search.type = "search"; search.placeholder = "Search songs…";
+    const list = el("div", "model-list");
+    const draw = () => {
+      list.replaceChildren();
+      for (const song of this.songs.filter((x) => x.title.toLowerCase().includes(search.value.toLowerCase()))) {
+        const card = el("div", "model-card");
+        card.append(el("h4", "", song.title),
+          el("p", "meta", `${sizeLabel(song.sizeBytes)}${song.durationSec ? ` · ${song.durationSec.toFixed(0)}s` : ""} · ${song.origin}${song.id === this.selectedSongId ? " · SELECTED" : ""}`));
+        const row = el("div", "row");
+        const use = el("button", "primary", "Use in Studio");
+        use.onclick = async () => { await this.loadSong(song, { keepStems: false }); this.view = "studio"; this.render(); };
+        const del = el("button", "", "Delete");
+        del.onclick = async () => { await this.audioLibrary.delete(song.id); this.songs = this.audioLibrary.list(); this.render(); };
+        row.append(use, del); card.append(row); list.append(card);
+      }
+      if (!list.children.length) list.append(el("p", "meta", "No songs match."));
+    };
+    search.oninput = draw; draw();
+    section.append(search, list);
+    return section;
+  }
+
+  // ---------- Visual DJ + resource monitor ----------
+  private visualizer(): HTMLElement {
+    const canvas = el("canvas", "visualizer");
+    canvas.width = 640; canvas.height = 140;
+    canvas.setAttribute("aria-label", "Stem visualizer");
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      const stems = this.stems.filter((x) => !x.detached);
+      const bars = 48;
+      for (let i = 0; i < bars; i++) {
+        let level = 0;
+        for (const st of stems) {
+          if (st.muted) continue;
+          const pcm = st.stem.pcm;
+          const idx = Math.floor((i / bars) * (pcm.length / 2)) * 2;
+          level += Math.abs(pcm[idx] ?? 0) * st.gain;
+        }
+        const h = Math.min(1, level) * 120;
+        const hue = 260 - (i / bars) * 80;
+        ctx.fillStyle = `hsl(${hue} 90% 70%)`;
+        ctx.save();
+        ctx.translate(10 + i * 13, 135);
+        ctx.transform(1, -0.18, 0, 1, 0, 0); // pseudo-3D lean
+        ctx.fillRect(0, -h, 9, h);
+        ctx.restore();
+      }
+    }
+    return canvas;
+  }
+
+  private resourceMonitor(): HTMLElement {
+    const box = el("div", "monitor");
+    const mem = (performance as any).memory;
+    const heap = mem ? `${sizeLabel(mem.usedJSHeapSize)} / ${sizeLabel(mem.jsHeapSizeLimit)} JS heap` : "JS heap: n/a";
+    box.append(el("p", "meta",
+      `Resources (browser proxies — no true CPU/GPU % in browsers): ${heap} · ` +
+      `${navigator.hardwareConcurrency ?? "?"} CPU threads · heaviness: ${this.settings.heaviness}` +
+      `${this.separating ? " · separating now" : ""}`));
+    const disk = el("p", "meta", "Disk: checking…");
+    void this.store.storageEstimate().then((est) => {
+      disk.textContent = est ? `Disk: ${sizeLabel(est.usage)} used of ${sizeLabel(est.quota)} quota` : "Disk: n/a";
+    });
+    box.append(disk, el("p", "meta", currentCapabilities().summary));
+    return box;
+  }
+
+  /** Export PCM in the chosen format. WAV is instant; MP3/M4A/Opus use
+   *  MediaRecorder (realtime encode) with the best mime the browser offers. */
+  private async exportPcm(pcm: Float32Array, sampleRate: number, name: string): Promise<void> {
+    const format = this.settings.exportFormat;
+    if (format === "wav") { downloadBlob(encodeWav(pcm, sampleRate), `${name}.wav`); return; }
+    const mimes: Record<string, string[]> = {
+      mp3: ["audio/mpeg"], m4a: ["audio/mp4", "audio/aac"],
+      opus: ["audio/ogg;codecs=opus", "audio/webm;codecs=opus"],
+    };
+    const mime = (mimes[format] ?? []).find((m) => typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(m));
+    if (!mime) {
+      this.status = `${format.toUpperCase()} encode not supported by this browser — exported WAV instead.`;
+      downloadBlob(encodeWav(pcm, sampleRate), `${name}.wav`);
+      this.renderStatus(); return;
+    }
+    this.status = `Encoding ${format.toUpperCase()} (realtime, ${(pcm.length / 2 / sampleRate).toFixed(0)}s)…`;
+    this.renderStatus();
+    const ctx = new AudioContext({ sampleRate });
+    const buffer = ctx.createBuffer(2, pcm.length / 2, sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      for (let i = 0; i < data.length; i++) data[i] = pcm[i * 2 + ch];
+    }
+    const dest = ctx.createMediaStreamDestination();
+    const recorder = new MediaRecorder(dest.stream, { mimeType: mime, audioBitsPerSecond: 192000 });
+    const chunks: Blob[] = [];
+    recorder.ondataavailable = (e) => chunks.push(e.data);
+    const done = new Promise<void>((resolve) => { recorder.onstop = () => resolve(); });
+    const src = ctx.createBufferSource(); src.buffer = buffer; src.connect(dest);
+    recorder.start(); src.start();
+    src.onended = () => recorder.stop();
+    await done; await ctx.close();
+    downloadBlob(new Blob(chunks, { type: mime }), `${name}.${format}`);
+    this.status = `Exported ${name}.${format}.`;
+    this.renderStatus();
   }
 
   // ---------- Library ----------
@@ -774,6 +935,25 @@ export class App {
     const searchRow = el("div", "row");
     searchRow.append(searchInput, searchButton);
     section.append(searchRow);
+    // Autocomplete: debounced companion suggestions, tap to search.
+    const suggestBox = el("div", "suggestions");
+    section.append(suggestBox);
+    let suggestTimer: ReturnType<typeof setTimeout> | undefined;
+    searchInput.oninput = () => {
+      clearTimeout(suggestTimer);
+      const q = searchInput.value.trim();
+      if (q.length < 2) { suggestBox.replaceChildren(); return; }
+      suggestTimer = setTimeout(async () => {
+        try {
+          const suggestions = await fetchSuggestions(this.settings.companionUrl, q);
+          suggestBox.replaceChildren(...suggestions.map((text) => {
+            const item = el("button", "suggestion", text);
+            item.onclick = () => { searchInput.value = text; suggestBox.replaceChildren(); void runSearch(); };
+            return item;
+          }));
+        } catch { suggestBox.replaceChildren(); }
+      }, 250);
+    };
     if (this.ytSearched) results.append(this.searchResultsList(listFormats));
     section.append(results);
 
@@ -884,49 +1064,101 @@ export class App {
   private settingsView(): HTMLElement {
     const section = el("section", "card");
     section.append(el("h2", "", "Settings"));
-    const policyPicker = createPicker({
-      ariaLabel: "Model downloads",
-      value: this.settings.downloadPolicy,
-      placeholder: "Download policy",
-      options: [
-        { value: "ask", label: "Ask before downloading models (show size first)" },
-        { value: "always", label: "Download automatically" },
-        { value: "never", label: "Never download" },
-      ],
-      onChange: (value) => {
-        this.settings.downloadPolicy = value as Settings["downloadPolicy"];
-        saveSettings(this.settings);
-        this.status = `Download policy: ${value}.`;
-        this.render();
-      },
-    });
-    const policyLabel = el("div", "field", "Model downloads");
-    policyLabel.append(policyPicker);
-    section.append(policyLabel);
-
-    const companion = el("input");
-    companion.type = "url";
-    companion.value = this.settings.companionUrl;
-    companion.onchange = () => {
-      this.settings.companionUrl = companion.value.trim();
-      saveSettings(this.settings);
+    const search = el("input"); search.type = "search";
+    search.placeholder = "Search settings…"; search.setAttribute("aria-label", "Search settings");
+    section.append(search);
+    const groups: { title: string; keywords: string; build: (box: HTMLElement) => void }[] = [
+      { title: "Performance", keywords: "heaviness eco balanced max cpu generation speed phone", build: (box) => {
+        const picker = createPicker({ ariaLabel: "Heaviness", value: this.settings.heaviness, placeholder: "Heaviness",
+          options: [
+            { value: "eco", label: "Eco — phone stays usable", hint: "half overlap, yields between segments, slightly lower quality" },
+            { value: "balanced", label: "Balanced", hint: "default quality, UI stays responsive" },
+            { value: "max", label: "Max — fastest, hogs phone", hint: "full overlap, no yielding" },
+          ],
+          onChange: (v) => { this.settings.heaviness = v as Settings["heaviness"]; saveSettings(this.settings); this.addLog("settings", `heaviness=${v}`); this.render(); } });
+        const label = el("div", "field", "Generation heaviness"); label.append(picker); box.append(label);
+        box.append(this.resourceMonitor());
+      }},
+      { title: "Downloads & companion", keywords: "download policy companion youtube url models", build: (box) => {
+        const picker = createPicker({ ariaLabel: "Model downloads", value: this.settings.downloadPolicy, placeholder: "Download policy",
+          options: [
+            { value: "ask", label: "Ask before downloading models (show size first)" },
+            { value: "always", label: "Download automatically" },
+            { value: "never", label: "Never download" },
+          ],
+          onChange: (v) => { this.settings.downloadPolicy = v as Settings["downloadPolicy"]; saveSettings(this.settings); this.render(); } });
+        const label = el("div", "field", "Model downloads"); label.append(picker); box.append(label);
+        const companion = el("input"); companion.type = "url"; companion.value = this.settings.companionUrl;
+        companion.onchange = () => { this.settings.companionUrl = companion.value.trim(); saveSettings(this.settings); };
+        const cl = el("label", "field", "Companion URL (YouTube source)"); cl.append(companion); box.append(cl);
+      }},
+      { title: "Export", keywords: "export format wav mp3 m4a opus preset settings import", build: (box) => {
+        const picker = createPicker({ ariaLabel: "Export format", value: this.settings.exportFormat, placeholder: "Export format",
+          options: ["wav", "mp3", "m4a", "opus"].map((f) => ({ value: f, label: f.toUpperCase(),
+            hint: f === "wav" ? "instant, lossless" : "realtime encode via MediaRecorder" })),
+          onChange: (v) => { this.settings.exportFormat = v as Settings["exportFormat"]; saveSettings(this.settings); this.render(); } });
+        const label = el("div", "field", "Stem/mix export format"); label.append(picker); box.append(label);
+        const row = el("div", "row");
+        const out = el("button", "", "Export settings");
+        out.onclick = () => downloadBlob(new Blob([JSON.stringify(
+          { app: "out-of-pitch-settings", version: 1, settings: this.settings }, null, 2)],
+          { type: "application/json" }), "out-of-pitch-settings.json");
+        const imp = createFileButton({ label: "Import settings…", accept: ".json,application/json", onFile: async (file) => {
+          try {
+            const parsed = JSON.parse(await file.text());
+            this.settings = { ...this.settings, ...(parsed.settings ?? parsed) };
+            saveSettings(this.settings); this.status = "Settings imported.";
+          } catch { this.status = "Settings import failed: invalid JSON."; }
+          this.render();
+        }});
+        row.append(out, imp); box.append(row);
+      }},
+      { title: "Appearance & visual DJ", keywords: "theme accent color animations visualizer 3d dj monitor", build: (box) => {
+        const accent = el("input"); accent.type = "color"; accent.value = this.settings.accent;
+        accent.oninput = () => { this.settings.accent = accent.value; saveSettings(this.settings); this.render(); };
+        const al = el("label", "field", "Accent color"); al.append(accent); box.append(al);
+        for (const [key, label] of [["animations", "Animations"], ["visualizer", "Visual DJ visualizer"], ["showResourceMonitor", "Resource monitor"]] as const) {
+          const btn = el("button", "", `${label}: ${this.settings[key] ? "on" : "off"}`);
+          btn.onclick = () => { this.settings[key] = !this.settings[key]; saveSettings(this.settings); this.render(); };
+          const row = el("div", "row"); row.append(btn); box.append(row);
+        }
+      }},
+      { title: "Logs", keywords: "logs export copy clipboard debug sections", build: (box) => {
+        box.append(el("p", "meta", "Choose sections, then copy or export. Logs stay on this device until you share them."));
+        const checks = new Map<string, HTMLInputElement>();
+        for (const name of LOG_SECTIONS) {
+          const row = el("label", "row");
+          const check = el("input"); check.type = "checkbox"; check.checked = true;
+          checks.set(name, check); row.append(check, el("span", "", name)); box.append(row);
+        }
+        const collect = () => this.log
+          .filter((e) => checks.get(e.section)?.checked)
+          .map((e) => `${e.at} [${e.section}] ${e.message}`).join("\n") || "(no log entries in selected sections)";
+        const row = el("div", "row");
+        const copy = el("button", "", "Copy logs to clipboard");
+        copy.onclick = async () => {
+          try { await navigator.clipboard.writeText(collect()); this.status = "Logs copied to clipboard."; }
+          catch { this.status = "Clipboard unavailable — use Export logs instead."; }
+          this.renderStatus();
+        };
+        const exp = el("button", "", "Export logs");
+        exp.onclick = () => downloadBlob(new Blob([collect()], { type: "text/plain" }), "out-of-pitch-logs.txt");
+        row.append(copy, exp); box.append(row);
+      }},
+    ];
+    const draw = () => {
+      section.querySelectorAll(".settings-group").forEach((n) => n.remove());
+      const q = search.value.toLowerCase();
+      for (const group of groups) {
+        if (q && !`${group.title} ${group.keywords}`.toLowerCase().includes(q)) continue;
+        const box = el("div", "settings-group");
+        box.append(el("h3", "", group.title));
+        group.build(box);
+        section.append(box);
+      }
     };
-    const companionLabel = el("label", "field", "Companion URL (YouTube source)");
-    companionLabel.append(companion);
-    section.append(companionLabel);
-
-    const storage = el("p", "meta", "Storage: checking…");
-    void this.store.storageEstimate().then((est) => {
-      storage.textContent = est
-        ? `Storage: ${sizeLabel(est.usage)} used of ${sizeLabel(est.quota)} quota (models + ${this.songs.length} saved song(s) in OPFS).`
-        : "Storage estimate unavailable in this browser.";
-    });
-    section.append(storage);
-    section.append(el("p", "meta", currentCapabilities().summary));
-    section.append(el("p", "meta",
-      "Active model per task is chosen in the Library (\"Use for …\"). Separation runs locally via ONNX Runtime Web " +
-      "(WebGPU when available, WASM otherwise). Pitch uses the built-in phase vocoder; Rubber Band is catalogued " +
-      "pending its GPL/commercial license decision."));
+    search.oninput = draw; draw();
     return section;
   }
+
 }

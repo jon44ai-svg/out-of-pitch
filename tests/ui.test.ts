@@ -14,7 +14,7 @@ describe("PWA shell (jsdom)", () => {
 
     expect(root.querySelector("h1")?.textContent).toBe("out-of-pitch");
     const tabs = [...root.querySelectorAll(".tab")].map((t) => t.textContent);
-    expect(tabs).toEqual(["Studio", "Library", "YouTube", "Settings"]);
+    expect(tabs).toEqual(["Studio", "Songs", "Models", "YouTube", "Settings"]);
     expect(root.textContent).toContain("Separate into stems");
     // Bug #1: separate saved-song selector + model sizes in the model selector.
     expect(root.textContent).toContain("No saved songs yet");
@@ -44,7 +44,7 @@ describe("PWA shell (jsdom)", () => {
     expect((root.querySelector('button[aria-label="Separation model"]') as HTMLButtonElement).textContent)
       .toContain("Spleeter 4-stem");
 
-    const libraryTab = [...root.querySelectorAll(".tab")].find((t) => t.textContent === "Library") as HTMLButtonElement;
+    const libraryTab = [...root.querySelectorAll(".tab")].find((t) => t.textContent === "Models") as HTMLButtonElement;
     libraryTab.click();
     expect(root.textContent).toContain("Spleeter 2-stem");
     expect(root.textContent).toContain("37.5 MiB");

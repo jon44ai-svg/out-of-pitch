@@ -160,6 +160,23 @@ const server = createServer(async (req, res) => {
       const limit = Math.min(25, Math.max(1, Number(url.searchParams.get("limit")) || 12));
       return json(res, 200, await youtubeSearch(query, limit));
     }
+    if (url.pathname === "/youtube/suggest") {
+      const q = (url.searchParams.get("q") || "").trim();
+      if (!q) return json(res, 200, { suggestions: [] });
+      // YouTube autocomplete (same source the site's search box uses).
+      const upstream = await fetch(
+        `https://suggestqueries.google.com/complete/search?client=youtube&ds=yt&q=${encodeURIComponent(q)}`,
+        { headers: { "User-Agent": "Mozilla/5.0" } },
+      );
+      const text = await upstream.text();
+      const match = text.match(/\[\s*"[^"]*"\s*,\s*(\[[\s\S]*?\])\s*[,\]]/);
+      let suggestions = [];
+      try {
+        const parsed = JSON.parse(match ? match[1] : "[]");
+        suggestions = parsed.map((x) => (Array.isArray(x) ? x[0] : x)).filter(Boolean).slice(0, 8);
+      } catch { suggestions = []; }
+      return json(res, 200, { suggestions });
+    }
     if (url.pathname === "/youtube/formats") {
       const videoUrl = url.searchParams.get("url");
       if (!videoUrl) return json(res, 400, { error: "Missing ?url=" });
