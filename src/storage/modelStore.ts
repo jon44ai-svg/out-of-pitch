@@ -11,6 +11,9 @@ import { totalSizeBytes } from "../types";
 export type DownloadPolicy = "ask" | "always" | "never";
 
 export type Heaviness = "eco" | "balanced" | "max";
+/** local: separate in browser. companion: PWA is only a client, a faster
+ *  native companion server does separation (and YouTube). */
+export type ComputeMode = "local" | "companion";
 export type ExportFormat = "wav" | "mp3" | "m4a" | "opus";
 
 export interface Settings {
@@ -18,6 +21,7 @@ export interface Settings {
   companionUrl: string;
   /** How hard separation may push the phone: eco yields + smaller overlap. */
   heaviness: Heaviness;
+  computeMode: ComputeMode;
   exportFormat: ExportFormat;
   accent: string;
   animations: boolean;
@@ -29,6 +33,7 @@ export const DEFAULT_SETTINGS: Settings = {
   downloadPolicy: "ask",
   companionUrl: "http://localhost:8787",
   heaviness: "balanced",
+  computeMode: "local",
   exportFormat: "wav",
   accent: "#b18cff",
   animations: true,

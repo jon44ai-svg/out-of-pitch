@@ -136,3 +136,28 @@ export async function fetchSuggestions(companionUrl: string, query: string): Pro
   );
   return data.suggestions ?? [];
 }
+
+export interface CompanionCapabilities {
+  ok: boolean; youtube: boolean; separation: boolean;
+  separationEngine: string | null; hint: string | null;
+}
+
+export async function fetchCapabilities(companionUrl: string): Promise<CompanionCapabilities> {
+  return companionJson<CompanionCapabilities>(companionUrl, "/capabilities");
+}
+
+/** Native companion separation: send WAV, get stem WAVs back. PWA = client only. */
+export async function separateViaCompanion(
+  companionUrl: string, wav: Blob, modelFile: string,
+): Promise<{ name: string; wav: Blob }[]> {
+  const res = await fetch(
+    `${companionUrl.replace(/\/$/, "")}/separate?model=${encodeURIComponent(modelFile)}`,
+    { method: "POST", body: wav, headers: { "Content-Type": "audio/wav" } },
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error ?? `Companion separation failed (${res.status}).`);
+  return (data.stems as { name: string; wavBase64: string }[]).map((stem) => {
+    const bytes = Uint8Array.from(atob(stem.wavBase64), (c) => c.charCodeAt(0));
+    return { name: stem.name, wav: new Blob([bytes], { type: "audio/wav" }) };
+  });
+}

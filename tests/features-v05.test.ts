@@ -53,3 +53,12 @@ describe("companion downloads", () => {
     expect(read("src/ui/app.ts")).toContain("Download the companion");
   });
 });
+
+describe("native companion compute mode", () => {
+  it("settings + companion endpoints + client wiring exist", () => {
+    expect(read("src/storage/modelStore.ts")).toContain("computeMode");
+    expect(read("companion/server.mjs")).toContain("/capabilities");
+    expect(read("companion/server.mjs")).toContain("/separate");
+    expect(read("src/ui/app.ts")).toContain("Native companion server (faster)");
+  });
+});

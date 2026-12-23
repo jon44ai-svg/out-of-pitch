@@ -13,7 +13,7 @@ import {
 } from "../storage/audioLibrary";
 import {
   downloadYoutubeAudio, fetchYoutubeFormats, formatDuration, formatViews,
-  fetchSuggestions, rankFormats, searchYoutube, type YoutubeSearchResult,
+  fetchCapabilities, fetchSuggestions, rankFormats, separateViaCompanion, searchYoutube, type YoutubeSearchResult,
 } from "../youtube/companion";
 import { currentCapabilities } from "../runtime/capabilities";
 import { confirmDialog, createFileButton, createPicker } from "./controls";
@@ -448,6 +448,27 @@ export class App {
       return;
     }
     const source = this.source;
+    if (this.settings.computeMode === "companion") {
+      this.separating = true; this.render();
+      try {
+        this.status = `Separating on native companion (${model.name})… phone is only the client.`;
+        this.renderStatus();
+        const modelFile = model.files?.[0]?.name ?? "UVR-MDX-NET-Inst_HQ_3.onnx";
+        const stemBlobs = await separateViaCompanion(
+          this.settings.companionUrl, encodeWav(source.pcm, source.sampleRate), modelFile);
+        const stems = [];
+        for (const sb of stemBlobs) {
+          const decoded = await decodeAudioFile(sb.wav, sb.name, "companion");
+          stems.push({ name: sb.name, pcm: decoded.pcm, sampleRate: decoded.sampleRate });
+        }
+        this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, muted: false, detached: false, rendered: null }));
+        this.status = `Stems ready from companion: ${stems.map((x) => x.name).join(", ")}.`;
+        this.addLog("separation", `companion done ${model.name}`);
+      } catch (err) {
+        this.status = `Companion separation failed: ${err instanceof Error ? err.message : String(err)}`;
+      } finally { this.separating = false; this.render(); }
+      return;
+    }
     this.separating = true;
     this.separatingModelId = model.id;
     this.render();
@@ -1103,6 +1124,24 @@ export class App {
           ],
           onChange: (v) => { this.settings.heaviness = v as Settings["heaviness"]; saveSettings(this.settings); this.addLog("settings", `heaviness=${v}`); this.render(); } });
         const label = el("div", "field", "Generation heaviness"); label.append(picker); box.append(label);
+        const mode = createPicker({ ariaLabel: "Compute mode", value: this.settings.computeMode, placeholder: "Compute mode",
+          options: [
+            { value: "local", label: "This device (browser)", hint: "separation runs locally, no server needed" },
+            { value: "companion", label: "Native companion server (faster)", hint: "app/PWA is only a client; companion does separation + YouTube" },
+          ],
+          onChange: async (v) => {
+            this.settings.computeMode = v as Settings["computeMode"]; saveSettings(this.settings);
+            if (v === "companion") {
+              try {
+                const caps = await fetchCapabilities(this.settings.companionUrl);
+                this.status = caps.separation
+                  ? `Companion separation ready (${caps.separationEngine}).`
+                  : `Companion reachable but native separation not installed. ${caps.hint ?? ""}`;
+              } catch { this.status = "Companion not reachable — start it, or switch back to This device."; }
+            }
+            this.render();
+          } });
+        const modeLabel = el("div", "field", "Where separation runs"); modeLabel.append(mode); box.append(modeLabel);
         box.append(this.resourceMonitor());
       }},
       { title: "Downloads & companion", keywords: "download policy companion youtube url models", build: (box) => {

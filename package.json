@@ -1,6 +1,6 @@
 {
   "name": "out-of-pitch",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "description": "PWA for audio model management, stem separation and per-stem pitch shifting",
@@ -14,9 +14,13 @@
     "test:coverage": "vitest run --coverage",
     "bench": "vitest run tests/perf.test.ts --reporter=verbose",
     "test:e2e": "vitest run tests/e2e.test.ts",
-    "test:regression": "vitest run tests/regression.test.ts"
+    "test:regression": "vitest run tests/regression.test.ts",
+    "cap:sync": "npm run build && npx cap sync android"
   },
   "devDependencies": {
+    "@capacitor/android": "^9.2.1",
+    "@capacitor/cli": "^9.2.1",
+    "@capacitor/core": "^9.2.1",
     "@types/node": "^26.6.12",
     "@vitest/coverage-v8": "^2.1.9",
     "jsdom": "^31.3.0",
