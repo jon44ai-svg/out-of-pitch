@@ -18,8 +18,17 @@ import {
 import { currentCapabilities } from "../runtime/capabilities";
 import { confirmDialog, createFileButton, createPicker } from "./controls";
 import { APP_VERSION } from "../version";
-import { loadOrt, ortCacheState } from "../engines/ort";
-import { separationLoadStatus } from "./separationStatus";
+import { configureOrtThreads, loadOrt, ortCacheState } from "../engines/ort";
+import { separationLoadStatus, startProgressHeartbeat } from "./separationStatus";
+import {
+  DEFAULT_PERF_CONFIG, PERF_FIELDS, clampPerfValue, loadPerfConfig,
+  type PerfConfig, type PerfModeConfig,
+} from "../runtime/perfConfig";
+import {
+  clearCheckpoint, loadCheckpointMeta, loadSegmentCheckpoints,
+  saveCheckpointMeta, saveSegmentCheckpoint, type CheckpointMeta,
+} from "../storage/checkpoint";
+import { copyLogs, downloadLogs, shareLogs } from "./logExport";
 
 type View = "studio" | "songs" | "library" | "youtube" | "settings";
 
@@ -81,6 +90,31 @@ export class App {
   private ytSearched = false;
   private log: LogEntry[] = [];
   private separationStartedAt = 0;
+  private perfConfig: PerfConfig = DEFAULT_PERF_CONFIG;
+  private checkpoint: CheckpointMeta | null = loadCheckpointMeta();
+  // Latest known progress, rendered by the 1 s heartbeat between the
+  // engine's (possibly minutes-apart) segment callbacks.
+  private progress = { label: "", fraction: null as number | null, segmentIndex: 0, segmentCount: 0 };
+  private stopHeartbeat: (() => void) | null = null;
+
+  private startHeartbeat(label: string): void {
+    this.stopHeartbeat?.();
+    this.separationStartedAt = performance.now();
+    this.progress = { label, fraction: null, segmentIndex: 0, segmentCount: 0 };
+    this.stopHeartbeat = startProgressHeartbeat(
+      () => ({
+        label: this.progress.label, fraction: this.progress.fraction,
+        segmentIndex: this.progress.segmentIndex, segmentCount: this.progress.segmentCount,
+        elapsedSec: (performance.now() - this.separationStartedAt) / 1000,
+      }),
+      (status) => { this.status = status; this.renderStatus(); },
+    );
+  }
+
+  private endHeartbeat(): void {
+    this.stopHeartbeat?.();
+    this.stopHeartbeat = null;
+  }
 
   private addLog(section: string, message: string): void {
     this.log.push({ at: new Date().toISOString(), section, message });
@@ -101,12 +135,19 @@ export class App {
       this.installPrompt = event as unknown as { prompt(): Promise<void> };
       this.render();
     });
+    this.perfConfig = await loadPerfConfig(this.settings.perfOverrides);
     await this.loadCatalog();
     this.songs = this.audioLibrary.list();
     // Restore the previously selected song so reloads / model switches
     // never lose it (bug #1: song was memory-only and unselectable).
     const saved = this.songs.find((s) => s.id === this.selectedSongId);
     if (saved) await this.loadSong(saved, { keepStems: false, quiet: true });
+    if (this.checkpoint) {
+      const c = this.checkpoint;
+      this.status = `Interrupted separation found: "${c.songTitle}" with ${c.modelName}, ` +
+        `segment ${c.segmentIndex}/${c.segmentCount} done. Resume in Studio, or discard it there.`;
+      this.addLog("separation", `checkpoint offered ${c.modelId} segment ${c.segmentIndex}/${c.segmentCount}`);
+    }
     this.render();
   }
 
@@ -429,6 +470,23 @@ export class App {
       this.renderStatus();
       this.abort?.abort();
     };
+    if (this.checkpoint && !this.separating) {
+      const c = this.checkpoint;
+      const banner = el("div", "row");
+      banner.append(el("span", "meta",
+        `Resume interrupted separation? "${c.songTitle}" · ${c.modelName} · segment ${c.segmentIndex}/${c.segmentCount}`));
+      const resume = el("button", "primary", "Resume separation");
+      resume.onclick = () => void this.resumeCheckpoint();
+      const discard = el("button", "", "Discard checkpoint");
+      discard.onclick = async () => {
+        await clearCheckpoint();
+        this.checkpoint = null;
+        this.status = "Checkpoint discarded.";
+        this.render();
+      };
+      banner.append(resume, discard);
+      section.append(banner);
+    }
     const row = el("div", "row");
     row.append(separate, cancel);
     if (!this.source) row.append(el("span", "meta", "Select or upload a song first."));
@@ -438,7 +496,26 @@ export class App {
     return section;
   }
 
-  private async runSeparation(modelId: string): Promise<void> {
+  private async resumeCheckpoint(): Promise<void> {
+    const c = this.checkpoint;
+    if (!c) return;
+    const song = this.songs.find((x) => x.id === c.songId);
+    if (!song) {
+      this.status = `Cannot resume: "${c.songTitle}" is no longer in Saved songs. Discard the checkpoint and start again.`;
+      this.renderStatus();
+      return;
+    }
+    if (this.selectedSongId !== song.id || !this.source) {
+      await this.loadSong(song, { keepStems: false, quiet: true });
+    }
+    setActiveModel("separation", c.modelId);
+    await this.runSeparation(c.modelId, { resume: c });
+  }
+
+  private async runSeparation(
+    modelId: string,
+    opts: { resume?: CheckpointMeta } = {},
+  ): Promise<void> {
     const model = this.catalog.find((m) => m.id === modelId);
     if (!model || !this.source || !model.engine) return;
     // Bug #5: no re-entry guard — a second tap while separating started a
@@ -456,10 +533,10 @@ export class App {
     // cannot separate, fall through to the local engine with the reason
     // shown -- never a dead end for a browser-runnable model.
     let fallbackNote = "";
-    if (this.settings.computeMode === "companion") {
+    if (this.settings.computeMode === "companion" && !opts.resume) {
       this.separating = true; this.render();
       try {
-        this.status = `Separating on native companion (${model.name})… phone is only the client.`;
+        this.startHeartbeat(`Separating on native companion (${model.name})… phone is only the client`);
         this.renderStatus();
         const modelFile = model.files?.[0]?.name ?? "UVR-MDX-NET-Inst_HQ_3.onnx";
         const stemBlobs = await separateViaCompanion(
@@ -473,59 +550,94 @@ export class App {
         this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, muted: false, detached: false, rendered: null }));
         this.status = `Stems ready from companion: ${stems.map((x) => x.name).join(", ")}.`;
         this.addLog("separation", `companion done ${model.name}`);
+        await clearCheckpoint(); this.checkpoint = null;
+        this.endHeartbeat();
         this.separating = false; this.render();
         return;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         if (!isCompanionUnavailable(message)) {
+          this.endHeartbeat();
           this.status = `Companion separation failed: ${message}`;
           this.separating = false; this.render();
           return;
         }
         fallbackNote = `Companion cannot separate here (${message}) Separating on this device instead. `;
         this.addLog("separation", `companion unavailable, local fallback ${model.name}: ${message}`);
-      } finally { this.separating = false; }
+      } finally { this.endHeartbeat(); this.separating = false; }
     }
     this.separating = true;
     this.separatingModelId = model.id;
     this.render();
     let engine;
+    let cancelled = false;
     try {
+      this.startHeartbeat(fallbackNote + `Preparing ${model.name}…`);
       if (!(await this.ensureDownloaded(model))) return;
       setActiveModel("separation", model.id);
       this.abort = new AbortController();
       // Accurate phases: only claim a first-run ONNX Runtime download
       // when Cache Storage proves it is not already cached.
-      this.status = fallbackNote + separationLoadStatus(await ortCacheState(), source.title, model.name);
+      this.progress.label = fallbackNote +
+        separationLoadStatus(await ortCacheState(), source.title, model.name);
       this.render();
+      // Resume reuses the checkpoint's mode/config so segment starts match.
+      const runHeaviness = opts.resume?.heaviness ?? this.settings.heaviness;
+      const perf = opts.resume?.perf ?? this.perfConfig[runHeaviness];
+      const effectiveThreads = configureOrtThreads(perf.threads);
       await loadOrt();
-      this.status = `Loading cached ${model.name}…`;
+      this.progress.label = `Loading cached ${model.name}…`;
       this.renderStatus();
       engine = await ENGINE_FACTORIES[model.engine](model, this.store);
-      this.status = `Separating "${source.title}" with ${model.name}…`;
-      this.renderStatus();
+      const resumeSegments = opts.resume
+        ? await loadSegmentCheckpoints(opts.resume.segmentIndex)
+        : undefined;
+      if (!opts.resume) { await clearCheckpoint(); this.checkpoint = null; }
+      this.progress.label =
+        `Separating "${source.title}" with ${model.name} (${runHeaviness})…`;
       this.separationStartedAt = performance.now();
-      const runHeaviness = this.settings.heaviness;
-      this.addLog("separation", `start ${model.name} heaviness=${runHeaviness} song="${source.title}"`);
-      const stems = await engine.separate(source.pcm, source.sampleRate, (fraction) => {
-        const elapsed = (performance.now() - this.separationStartedAt) / 1000;
-        const eta = fraction > 0.02 ? ` · ~${Math.ceil(elapsed / fraction - elapsed)}s left` : "";
-        this.status = `Separating with ${model.name} (${runHeaviness})… ${Math.round(fraction * 100)}% · ${elapsed.toFixed(0)}s${eta}`;
-        this.renderStatus();
-      }, this.abort.signal, { heaviness: runHeaviness });
+      this.addLog("separation",
+        `${opts.resume ? "resume" : "start"} ${model.name} heaviness=${runHeaviness} ` +
+        `perf=${JSON.stringify(perf)} threads=${effectiveThreads} song="${source.title}"`);
+      const songId = this.selectedSongId ?? `unsaved:${source.title}:${source.durationSec}`;
+      const stems = await engine.separate(source.pcm, source.sampleRate, (fraction, detail) => {
+        this.progress.fraction = fraction;
+        if (detail) {
+          this.progress.segmentIndex = detail.segmentIndex;
+          this.progress.segmentCount = detail.segmentCount;
+        }
+      }, this.abort.signal, {
+        heaviness: runHeaviness, perf, resumeSegments,
+        onCheckpoint: async (segment) => {
+          await saveSegmentCheckpoint(segment);
+          this.checkpoint = {
+            songId, songTitle: source.title, modelId: model.id, modelName: model.name,
+            heaviness: runHeaviness, perf,
+            segmentIndex: segment.segmentIndex + 1, segmentCount: segment.segmentCount,
+            sampleRate: source.sampleRate, frames: source.pcm.length / 2,
+            updatedAt: Date.now(),
+          };
+          saveCheckpointMeta(this.checkpoint);
+        },
+      });
       this.addLog("separation", `done ${model.name} in ${((performance.now() - this.separationStartedAt) / 1000).toFixed(1)}s`);
+      await clearCheckpoint(); this.checkpoint = null;
       this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, muted: false, detached: false, rendered: null }));
       this.status = `Stems ready: ${stems.map((s) => s.name).join(", ")}. Pitch each one below.`;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       // Cancelling is not a failure; and translate ORT's cryptic
       // concurrency error if it ever surfaces again despite the queue.
-      this.status = message.includes("cancelled")
+      cancelled = message.includes("cancelled");
+      this.status = cancelled
         ? "Separation cancelled. Song and model are still selected — tap Separate to run again."
         : message.includes("Session already started")
           ? "Separation failed: another inference was still running. Wait a few seconds and tap Separate again."
           : `Separation failed: ${message}`;
     } finally {
+      this.endHeartbeat();
+      // Clear on success (above) and cancel; keep on failure so Resume works.
+      if (cancelled) { await clearCheckpoint(); this.checkpoint = null; }
       await engine?.dispose().catch(() => undefined);
       this.separating = false;
       this.separatingModelId = null;
@@ -1150,6 +1262,47 @@ export class App {
           ],
           onChange: (v) => { this.settings.heaviness = v as Settings["heaviness"]; saveSettings(this.settings); this.addLog("settings", `heaviness=${v}`); this.render(); } });
         const label = el("div", "field", "Generation heaviness (applies to next separation)"); label.append(picker); box.append(label);
+        // Numeric perf-mode config: defaults from perf.json, overrides here.
+        const modeName = this.settings.heaviness;
+        box.append(el("p", "meta",
+          `Performance mode "${modeName}" values (defaults from perf.json; edits override and persist). ` +
+          "overlapFraction: segmented crossfade overlap · stepFraction: SCNet segment step (smaller = slower, better) · " +
+          "dutyCycleMs: yield between segments · threads: requested WASM threads (browser may cap at 1)."));
+        const fieldLabels: Record<keyof PerfModeConfig, string> = {
+          overlapFraction: "overlapFraction (0–1)", stepFraction: "stepFraction (0.05–1)",
+          dutyCycleMs: "dutyCycleMs (0–1000)", threads: "threads (1–16)",
+        };
+        for (const field of PERF_FIELDS) {
+          const input = el("input");
+          input.type = "number";
+          input.step = field === "overlapFraction" || field === "stepFraction" ? "0.05" : "1";
+          input.value = String(this.perfConfig[modeName][field]);
+          input.setAttribute("aria-label", `${modeName} ${field}`);
+          input.onchange = () => {
+            const value = clampPerfValue(field, input.value);
+            if (value === null) { input.value = String(this.perfConfig[modeName][field]); return; }
+            input.value = String(value);
+            this.settings.perfOverrides = {
+              ...this.settings.perfOverrides,
+              [modeName]: { ...this.settings.perfOverrides?.[modeName], [field]: value },
+            };
+            saveSettings(this.settings);
+            this.perfConfig[modeName][field] = value;
+            this.addLog("settings", `perf ${modeName}.${field}=${value}`);
+          };
+          const fieldLabel = el("label", "field", fieldLabels[field]);
+          fieldLabel.append(input);
+          box.append(fieldLabel);
+        }
+        const resetPerf = el("button", "", "Reset performance overrides to perf.json");
+        resetPerf.onclick = async () => {
+          this.settings.perfOverrides = undefined;
+          saveSettings(this.settings);
+          this.perfConfig = await loadPerfConfig(undefined);
+          this.addLog("settings", "perf overrides reset");
+          this.render();
+        };
+        box.append(resetPerf);
         const mode = createPicker({ ariaLabel: "Compute mode", value: this.settings.computeMode, placeholder: "Compute mode",
           options: [
             { value: "local", label: "This device (browser)", hint: "separation runs locally, no server needed" },
@@ -1232,20 +1385,36 @@ export class App {
         const collect = () => this.log
           .filter((e) => checks.get(e.section)?.checked)
           .map((e) => `${e.at} [${e.section}] ${e.message}`).join("\n") || "(no log entries in selected sections)";
+        const area = el("textarea", "logs-text");
+        area.readOnly = true;
+        area.rows = 8;
+        area.setAttribute("aria-label", "Logs (select and copy manually)");
+        area.placeholder = "Logs appear here for manual copy…";
+        const refreshArea = () => { area.value = collect(); };
+        refreshArea();
+        for (const toggle of box.querySelectorAll(".toggle")) {
+          toggle.addEventListener("click", refreshArea);
+        }
         const row = el("div", "row");
+        const share = el("button", "", "Share logs");
+        share.onclick = async () => {
+          refreshArea();
+          this.status = await shareLogs(collect());
+          this.renderStatus();
+        };
         const copy = el("button", "", "Copy logs to clipboard");
         copy.onclick = async () => {
-          try { await navigator.clipboard.writeText(collect()); this.status = "Logs copied to clipboard."; }
-          catch { this.status = "Clipboard unavailable — use Export logs instead."; }
+          refreshArea();
+          this.status = await copyLogs(collect());
           this.renderStatus();
         };
         const exp = el("button", "", "Export logs");
         exp.onclick = () => {
-          downloadBlob(new Blob([collect()], { type: "text/plain" }), "out-of-pitch-logs.txt");
-          this.status = "Logs exported — check Downloads for out-of-pitch-logs.txt";
+          refreshArea();
+          this.status = downloadLogs(collect());
           this.renderStatus();
         };
-        row.append(copy, exp); box.append(row);
+        row.append(share, copy, exp); box.append(row, area);
       }},
     ];
     const draw = () => {

@@ -28,6 +28,21 @@ const ORT_CDN = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.we
 
 let ortPromise: Promise<OrtModule> | null = null;
 let ortLoaded = false;
+let requestedThreads: number | null = null;
+
+/**
+ * Perf-mode thread request (perf.json/Settings). Effective threads are
+ * capped by browser capability (1 without cross-origin isolation, else
+ * min(4, cores)); returns the effective count so UI can say so honestly.
+ */
+export function configureOrtThreads(requested: number): number {
+  requestedThreads = Math.max(1, Math.round(requested));
+  const effective = Math.min(requestedThreads, currentCapabilities().wasmThreads);
+  if (ortLoaded && ortPromise) {
+    void ortPromise.then((ort) => { ort.env.wasm.numThreads = effective; }).catch(() => undefined);
+  }
+  return effective;
+}
 
 /**
  * Whether starting separation will download ONNX Runtime or reuse it.
@@ -54,7 +69,10 @@ export function loadOrt(): Promise<OrtModule> {
   if (!ortPromise) {
     ortPromise = (async () => {
       const ort = (await import(/* @vite-ignore */ ORT_CDN)) as OrtModule;
-      ort.env.wasm.numThreads = currentCapabilities().wasmThreads;
+      ort.env.wasm.numThreads = Math.min(
+        requestedThreads ?? currentCapabilities().wasmThreads,
+        currentCapabilities().wasmThreads,
+      );
       ortLoaded = true;
       return ort;
     })().catch((err) => { ortPromise = null; throw err; });

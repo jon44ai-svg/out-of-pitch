@@ -207,3 +207,4 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 .monitor { background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; margin: 10px 0; }
 
 .download-link { display:inline-block; padding:8px 12px; border:1px solid var(--border); border-radius:999px; background:var(--surface-2); color:var(--text); text-decoration:none; }
+.logs-text { width: 100%; box-sizing: border-box; font-family: monospace; font-size: 0.75rem; }

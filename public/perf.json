@@ -1,0 +1,1 @@
+{"balanced":{"dutyCycleMs":0,"overlapFraction":1,"stepFraction":0.25,"threads":4},"eco":{"dutyCycleMs":30,"overlapFraction":0.5,"stepFraction":0.5,"threads":1},"max":{"dutyCycleMs":0,"overlapFraction":1,"stepFraction":0.25,"threads":8}}

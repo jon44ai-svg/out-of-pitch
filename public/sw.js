@@ -7,7 +7,7 @@
 const CACHE = "out-of-pitch-v7";
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE).then((cache) => cache.addAll(["./", "./index.html", "./manifest.webmanifest", "./icon.svg", "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png", "./apple-touch-icon.png", "./models.csv"])),
+    caches.open(CACHE).then((cache) => cache.addAll(["./", "./index.html", "./manifest.webmanifest", "./icon.svg", "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png", "./apple-touch-icon.png", "./models.csv", "./perf.json"])),
   );
   self.skipWaiting();
 });
@@ -27,6 +27,7 @@ self.addEventListener("fetch", (event) => {
     url.pathname.endsWith("/") ||
     url.pathname.endsWith("/index.html") ||
     url.pathname.endsWith("/models.csv") ||
+    url.pathname.endsWith("/perf.json") ||
     url.pathname.endsWith("/manifest.webmanifest");
   if (isShell) {
     // Network-first: a fresh deploy is picked up on the next load, not the

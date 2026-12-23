@@ -1,5 +1,6 @@
 import type { AudioModel, ModelFile } from "../types";
 import { totalSizeBytes } from "../types";
+import type { PerfOverrides } from "../runtime/perfConfig";
 
 /**
  * Model file storage in OPFS (Origin Private File System): survives reloads,
@@ -21,6 +22,8 @@ export interface Settings {
   companionUrl: string;
   /** How hard separation may push the phone: eco yields + smaller overlap. */
   heaviness: Heaviness;
+  /** Per-mode numeric overrides over public/perf.json defaults. */
+  perfOverrides?: PerfOverrides;
   computeMode: ComputeMode;
   exportFormat: ExportFormat;
   accent: string;

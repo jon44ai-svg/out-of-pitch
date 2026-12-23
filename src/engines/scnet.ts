@@ -1,7 +1,8 @@
 import type { AudioModel, Stem } from "../types";
 import type { ModelStore } from "../storage/modelStore";
 import { fft } from "../audio/stft";
-import type { SeparateOptions, SeparationEngine } from "./engine";
+import { perfFor, type ProgressDetail, type SeparateOptions, type SeparationEngine } from "./engine";
+import type { SegmentCheckpoint } from "../storage/checkpoint";
 import { createSession, runModel, type OrtSession } from "./ort";
 
 /**
@@ -34,9 +35,12 @@ const HOP = 1024;
 const PADDED_SAMPLES = 486400; // segment zero-padded right by 1,300 (SCNet.forward)
 const SCALE = 1 / Math.sqrt(N_FFT);
 
-/** Segment step as a fraction of the segment, per heaviness. */
-export function scnetStepFraction(heaviness: SeparateOptions["heaviness"]): number {
-  return heaviness === "eco" ? 0.5 : 0.25;
+/** Segment step fraction from resolved perf config (perf.json/Settings). */
+export function scnetStepFraction(
+  heaviness: SeparateOptions["heaviness"],
+  perf?: SeparateOptions["perf"],
+): number {
+  return perfFor({ heaviness, perf }).stepFraction;
 }
 
 /** Reflect index into [0, length) without repeating the endpoint (torch reflect). */
@@ -143,7 +147,7 @@ class ScnetEngine implements SeparationEngine {
   async separate(
     stereoPcm: Float32Array,
     sampleRate: number,
-    onProgress: (fraction: number) => void,
+    onProgress: (fraction: number, detail?: ProgressDetail) => void,
     signal?: AbortSignal,
     options?: SeparateOptions,
   ): Promise<Stem[]> {
@@ -152,8 +156,8 @@ class ScnetEngine implements SeparationEngine {
     }
     const frames = stereoPcm.length / 2;
     if (frames === 0) throw new Error("No audio to separate.");
-    const heaviness = options?.heaviness ?? "balanced";
-    const step = Math.round(SCNET_SEGMENT_SAMPLES * scnetStepFraction(heaviness));
+    const perf = perfFor(options);
+    const step = Math.round(SCNET_SEGMENT_SAMPLES * perf.stepFraction);
 
     // demix() normalization: mean/std of the mono mix, applied to both
     // channels; mean not added back to any stem.
@@ -190,7 +194,25 @@ class ScnetEngine implements SeparationEngine {
     const weight = new Float32Array(frames);
     const fade = Math.floor(SCNET_SEGMENT_SAMPLES / 10);
 
-    for (let segIdx = 0; segIdx < starts.length; segIdx++) {
+    const accumulate = (seg: SegmentCheckpoint) => {
+      for (let i = 0; i < SCNET_SEGMENT_SAMPLES; i++) {
+        const pos = seg.startFrame + i;
+        if (pos < 0 || pos >= frames) continue;
+        weight[pos] += seg.weights[i];
+        for (const { name, pcm } of seg.stems) {
+          const target = outputs.get(name)!;
+          target[pos * 2] += pcm[i * 2] * seg.weights[i];
+          target[pos * 2 + 1] += pcm[i * 2 + 1] * seg.weights[i];
+        }
+      }
+    };
+    const resumed = options?.resumeSegments ?? [];
+    for (const seg of resumed) accumulate(seg);
+    if (resumed.length) {
+      onProgress(resumed.length / starts.length,
+        { segmentIndex: resumed.length, segmentCount: starts.length });
+    }
+    for (let segIdx = resumed.length; segIdx < starts.length; segIdx++) {
       if (signal?.aborted) throw new Error("Separation cancelled.");
       const start = starts[segIdx];
       const segment = new Float32Array(SCNET_SEGMENT_SAMPLES * 2);
@@ -203,27 +225,28 @@ class ScnetEngine implements SeparationEngine {
       const stems = unpackScnetSegment(output);
       const first = segIdx === 0;
       const last = segIdx === starts.length - 1;
+      const weights = new Float32Array(SCNET_SEGMENT_SAMPLES);
       for (let i = 0; i < SCNET_SEGMENT_SAMPLES; i++) {
-        const pos = start + i;
-        if (pos < 0 || pos >= frames) continue;
         let w = 1;
         if (!first && i < fade) w = Math.min(w, i / (fade - 1));
         if (!last && i >= SCNET_SEGMENT_SAMPLES - fade) {
           w = Math.min(w, (SCNET_SEGMENT_SAMPLES - 1 - i) / (fade - 1));
         }
-        weight[pos] += w;
-        for (const [name, pcm] of stems) {
-          const target = outputs.get(name)!;
-          target[pos * 2] += pcm[i * 2] * w;
-          target[pos * 2 + 1] += pcm[i * 2 + 1] * w;
-        }
+        weights[i] = w;
       }
-      onProgress(Math.min(1, (segIdx + 1) / starts.length));
-      if (heaviness !== "max") {
-        await new Promise((r) => setTimeout(r, heaviness === "eco" ? 30 : 0));
+      const checkpoint: SegmentCheckpoint = {
+        segmentIndex: segIdx, segmentCount: starts.length, startFrame: start, weights,
+        stems: [...stems].map(([name, pcm]) => ({ name, pcm })),
+      };
+      accumulate(checkpoint);
+      await options?.onCheckpoint?.(checkpoint);
+      onProgress(Math.min(1, (segIdx + 1) / starts.length),
+        { segmentIndex: segIdx + 1, segmentCount: starts.length });
+      if (perf.dutyCycleMs > 0 || (options?.heaviness ?? "balanced") !== "max") {
+        await new Promise((r) => setTimeout(r, perf.dutyCycleMs));
       }
     }
-    onProgress(1);
+    onProgress(1, { segmentIndex: starts.length, segmentCount: starts.length });
 
     return SCNET_STEMS.map((name) => {
       const pcm = outputs.get(name)!;
