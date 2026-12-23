@@ -27,14 +27,37 @@ import { currentCapabilities } from "../runtime/capabilities";
 const ORT_CDN = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.webgpu.min.mjs";
 
 let ortPromise: Promise<OrtModule> | null = null;
+let ortLoaded = false;
+
+/**
+ * Whether starting separation will download ONNX Runtime or reuse it.
+ * "loaded": already imported this session. "cached": the service worker
+ * runtime-cached the pinned CDN module on a previous run. "download":
+ * Cache Storage is available and has no copy — a real first run.
+ * "unknown": no Cache Storage to ask (status text must not claim either).
+ */
+export type OrtCacheState = "loaded" | "cached" | "download" | "unknown";
+
+export async function ortCacheState(
+  cacheStorage: Pick<CacheStorage, "match"> | undefined = globalThis.caches,
+): Promise<OrtCacheState> {
+  if (ortLoaded) return "loaded";
+  if (!cacheStorage?.match) return "unknown";
+  try {
+    return (await cacheStorage.match(ORT_CDN)) ? "cached" : "download";
+  } catch {
+    return "unknown";
+  }
+}
 
 export function loadOrt(): Promise<OrtModule> {
   if (!ortPromise) {
     ortPromise = (async () => {
       const ort = (await import(/* @vite-ignore */ ORT_CDN)) as OrtModule;
       ort.env.wasm.numThreads = currentCapabilities().wasmThreads;
+      ortLoaded = true;
       return ort;
-    })();
+    })().catch((err) => { ortPromise = null; throw err; });
   }
   return ortPromise;
 }

@@ -1,4 +1,4 @@
-# out-of-pitch feature status — updated 2026-12-23 17:09 IST (v0.6.2 shipped)
+# out-of-pitch feature status — updated 2026-12-23 17:09 IST (v0.6.3 shipped)
 
 | # | Feature | Status | % |
 |---|---|---|---|

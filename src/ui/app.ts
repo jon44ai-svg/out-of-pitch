@@ -18,6 +18,8 @@ import {
 import { currentCapabilities } from "../runtime/capabilities";
 import { confirmDialog, createFileButton, createPicker } from "./controls";
 import { APP_VERSION } from "../version";
+import { loadOrt, ortCacheState } from "../engines/ort";
+import { separationLoadStatus } from "./separationStatus";
 
 type View = "studio" | "songs" | "library" | "youtube" | "settings";
 
@@ -477,9 +479,16 @@ export class App {
       if (!(await this.ensureDownloaded(model))) return;
       setActiveModel("separation", model.id);
       this.abort = new AbortController();
-      this.status = `Separating "${source.title}" with ${model.name}… (first run also downloads ONNX Runtime)`;
+      // Accurate phases: only claim a first-run ONNX Runtime download
+      // when Cache Storage proves it is not already cached.
+      this.status = separationLoadStatus(await ortCacheState(), source.title, model.name);
       this.render();
+      await loadOrt();
+      this.status = `Loading cached ${model.name}…`;
+      this.renderStatus();
       engine = await ENGINE_FACTORIES[model.engine](model, this.store);
+      this.status = `Separating "${source.title}" with ${model.name}…`;
+      this.renderStatus();
       this.separationStartedAt = performance.now();
       this.addLog("separation", `start ${model.name} heaviness=${this.settings.heaviness} song="${source.title}"`);
       const stems = await engine.separate(source.pcm, source.sampleRate, (fraction) => {
