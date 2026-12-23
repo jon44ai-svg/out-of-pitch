@@ -9,8 +9,68 @@ export function hann(size: number): Float32Array {
   return w;
 }
 
-/** In-place iterative Cooley–Tukey FFT. re/im length must be a power of two. */
+/** FFT for any size: radix-2 for powers of two, Bluestein otherwise (MDX n_fft=7680). */
 export function fft(re: Float64Array, im: Float64Array, inverse: boolean): void {
+  const n = re.length;
+  if ((n & (n - 1)) !== 0) {
+    bluestein(re, im, inverse);
+    if (inverse) for (let i = 0; i < n; i++) { re[i] /= n; im[i] /= n; }
+    return;
+  }
+  radix2(re, im, inverse);
+}
+
+const bluesteinCache = new Map<string, { bRe: Float64Array; bIm: Float64Array; m: number }>();
+
+function bluestein(re: Float64Array, im: Float64Array, inverse: boolean): void {
+  const n = re.length;
+  let m = 1;
+  while (m < 2 * n - 1) m <<= 1;
+  const sign = inverse ? 1 : -1;
+  const key = `${n}:${sign}`;
+  let cached = bluesteinCache.get(key);
+  if (!cached) {
+    const bRe = new Float64Array(m);
+    const bIm = new Float64Array(m);
+    for (let i = 0; i < n; i++) {
+      const angle = (sign * Math.PI * ((i * i) % (2 * n))) / n;
+      bRe[i] = Math.cos(-angle);
+      bIm[i] = Math.sin(-angle);
+      if (i > 0) { bRe[m - i] = bRe[i]; bIm[m - i] = bIm[i]; }
+    }
+    radix2(bRe, bIm, false);
+    cached = { bRe, bIm, m };
+    bluesteinCache.set(key, cached);
+  }
+  const aRe = new Float64Array(m);
+  const aIm = new Float64Array(m);
+  for (let i = 0; i < n; i++) {
+    const angle = (sign * Math.PI * ((i * i) % (2 * n))) / n;
+    const c = Math.cos(angle);
+    const s = Math.sin(angle);
+    aRe[i] = re[i] * c - im[i] * s;
+    aIm[i] = re[i] * s + im[i] * c;
+  }
+  radix2(aRe, aIm, false);
+  for (let i = 0; i < m; i++) {
+    const r = aRe[i] * cached.bRe[i] - aIm[i] * cached.bIm[i];
+    const s = aRe[i] * cached.bIm[i] + aIm[i] * cached.bRe[i];
+    aRe[i] = r;
+    aIm[i] = s;
+  }
+  radix2(aRe, aIm, true);
+  for (let i = 0; i < n; i++) {
+    const angle = (sign * Math.PI * ((i * i) % (2 * n))) / n;
+    const c = Math.cos(angle);
+    const s = Math.sin(angle);
+    const r = aRe[i] * c - aIm[i] * s;
+    const si = aRe[i] * s + aIm[i] * c;
+    re[i] = r;
+    im[i] = si;
+  }
+}
+
+function radix2(re: Float64Array, im: Float64Array, inverse: boolean): void {
   const n = re.length;
   for (let i = 1, j = 0; i < n; i++) {
     let bit = n >> 1;

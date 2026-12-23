@@ -22,6 +22,8 @@ interface OrtModule {
   env: { wasm: { numThreads: number } };
 }
 
+import { currentCapabilities } from "../runtime/capabilities";
+
 const ORT_CDN = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.webgpu.min.mjs";
 
 let ortPromise: Promise<OrtModule> | null = null;
@@ -30,7 +32,7 @@ export function loadOrt(): Promise<OrtModule> {
   if (!ortPromise) {
     ortPromise = (async () => {
       const ort = (await import(/* @vite-ignore */ ORT_CDN)) as OrtModule;
-      ort.env.wasm.numThreads = Math.min(4, navigator.hardwareConcurrency || 2);
+      ort.env.wasm.numThreads = currentCapabilities().wasmThreads;
       return ort;
     })();
   }
@@ -39,7 +41,7 @@ export function loadOrt(): Promise<OrtModule> {
 
 export async function createSession(modelBytes: ArrayBuffer): Promise<OrtSession> {
   const ort = await loadOrt();
-  const providers = "gpu" in navigator ? ["webgpu", "wasm"] : ["wasm"];
+  const providers = currentCapabilities().providers;
   try {
     return await ort.InferenceSession.create(modelBytes, { executionProviders: providers });
   } catch {

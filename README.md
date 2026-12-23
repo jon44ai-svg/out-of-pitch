@@ -59,7 +59,9 @@ vendored) and runs it with bridge shims. Design + evidence:
 ```bash
 npm ci
 npm run dev        # Vite dev server
-npm test           # vitest (catalog CSV, STFT round-trip, pitch shift)
+npm test           # vitest: unit + integration + UI (jsdom) + perf budgets
+npm run bench      # timing table (DSP RTF on this machine)
+npm run test:coverage
 npm run build      # typecheck + production build
 ```
 
@@ -77,5 +79,6 @@ src/youtube/    companion client + format ranking
 src/ui/         Studio / Library / YouTube / Settings views
 companion/      localhost YouTube source server
 public/models.csv  bundled model catalog (import your own in the Library)
-docs/research/  model catalog + Grayjay YouTube source research
+docs/research/  model catalog, Grayjay YouTube source, relevant-repos.xlsx (50 repos, 1k+ stars)
+docs/PERFORMANCE.md  measured DSP timings + phone-vs-computer estimates
 ```

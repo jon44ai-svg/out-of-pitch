@@ -48,3 +48,14 @@ describe("pitch shift", () => {
     expect(freq).toBeLessThan(960);
   });
 });
+
+describe("non-power-of-two FFT (MDX n_fft=7680)", () => {
+  it("STFT round-trips at n_fft 7680 via Bluestein", () => {
+    const signal = sine(440, 1);
+    const spec = stft(signal, 7680, 1024);
+    const back = istft(spec, 7680, 1024, signal.length);
+    let error = 0;
+    for (let i = 16384; i < signal.length - 16384; i++) error = Math.max(error, Math.abs(back[i] - signal[i]));
+    expect(error).toBeLessThan(0.01);
+  });
+});

@@ -9,6 +9,7 @@ import {
 import type { AudioFormatOption, AudioModel, ModelTask, SourceAudio, Stem } from "../types";
 import { hasKnownSize, sizeLabel, totalSizeBytes } from "../types";
 import { downloadYoutubeAudio, fetchYoutubeFormats, rankFormats } from "../youtube/companion";
+import { currentCapabilities } from "../runtime/capabilities";
 
 type View = "studio" | "library" | "youtube" | "settings";
 
@@ -134,7 +135,7 @@ export class App {
     header.append(el("h1", "", "out-of-pitch"), el("p", "tagline", "models · stems · pitch — local in your browser"));
     const nav = el("nav", "tabs");
     (["studio", "library", "youtube", "settings"] as View[]).forEach((view) => {
-      const button = el("button", view === this.view ? "tab active" : "tab", view[0].toUpperCase() + view.slice(1));
+      const button = el("button", view === this.view ? "tab active" : "tab", view === "youtube" ? "YouTube" : view[0].toUpperCase() + view.slice(1));
       button.onclick = () => { this.view = view; this.render(); };
       nav.append(button);
     });
@@ -570,6 +571,7 @@ export class App {
         : "Storage estimate unavailable in this browser.";
     });
     section.append(storage);
+    section.append(el("p", "meta", currentCapabilities().summary));
     section.append(el("p", "meta",
       "Active model per task is chosen in the Library (\"Use for …\"). Separation runs locally via ONNX Runtime Web " +
       "(WebGPU when available, WASM otherwise). Pitch uses the built-in phase vocoder; Rubber Band is catalogued " +

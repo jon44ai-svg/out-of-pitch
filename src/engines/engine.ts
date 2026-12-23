@@ -62,9 +62,10 @@ export abstract class SegmentedEngine implements SeparationEngine {
         }
       }
       segmentIndex++;
-      onProgress(segmentIndex / segmentCount);
+      onProgress(Math.min(1, segmentIndex / segmentCount));
       if (end >= frames) break;
     }
+    onProgress(1);
     const result: Stem[] = [];
     for (const [name, pcm] of outputs) {
       for (let i = 0; i < frames; i++) {
