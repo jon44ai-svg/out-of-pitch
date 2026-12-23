@@ -1,0 +1,13 @@
+import type { EngineFactory } from "./engine";
+import { createMdxEngine } from "./mdx";
+import { createSpleeterEngine } from "./spleeter";
+
+/** Engine key (catalog CSV `engine` column) -> factory. Add new models here. */
+export const ENGINE_FACTORIES: Record<string, EngineFactory> = {
+  spleeter: createSpleeterEngine,
+  mdx: createMdxEngine,
+};
+
+export function isRunnable(engineKey: string | undefined): boolean {
+  return !!engineKey && engineKey in ENGINE_FACTORIES;
+}

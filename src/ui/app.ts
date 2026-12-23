@@ -1,0 +1,579 @@
+import { mergeCatalog, parseModelCsv, searchModels } from "../catalog/csv";
+import { ENGINE_FACTORIES, isRunnable } from "../engines/registry";
+import { decodeAudioFile, downloadBlob, encodeWav } from "../audio/audio";
+import { pitchShiftStereo } from "../audio/pitch";
+import {
+  ModelStore, loadActiveModels, loadImportedCsv, loadSettings,
+  saveImportedCsv, saveSettings, setActiveModel, type Settings,
+} from "../storage/modelStore";
+import type { AudioFormatOption, AudioModel, ModelTask, SourceAudio, Stem } from "../types";
+import { hasKnownSize, sizeLabel, totalSizeBytes } from "../types";
+import { downloadYoutubeAudio, fetchYoutubeFormats, rankFormats } from "../youtube/companion";
+
+type View = "studio" | "library" | "youtube" | "settings";
+
+interface StemState {
+  stem: Stem;
+  semitones: number;
+  gain: number;
+  muted: boolean;
+  rendered: Float32Array | null;
+}
+
+const TASK_LABELS: Record<ModelTask, string> = {
+  separation: "Stem separation",
+  "voice-conversion": "Voice conversion",
+  "pitch-dsp": "Pitch DSP",
+  generation: "Generation",
+  "prompt-isolation": "Prompt isolation",
+};
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text = ""): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text) node.textContent = text;
+  return node;
+}
+
+export class App {
+  private root: HTMLElement;
+  private store = new ModelStore();
+  private settings: Settings = loadSettings();
+  private catalog: AudioModel[] = [];
+  private readyIds = new Set<string>();
+  private view: View = "studio";
+  private source: SourceAudio | null = null;
+  private stems: StemState[] = [];
+  private audioCtx: AudioContext | null = null;
+  private playing: AudioBufferSourceNode[] = [];
+  private status = "";
+  private abort: AbortController | null = null;
+
+  constructor(root: HTMLElement) {
+    this.root = root;
+  }
+
+  async init(): Promise<void> {
+    await this.loadCatalog();
+    this.render();
+  }
+
+  private async loadCatalog(): Promise<void> {
+    let models: AudioModel[] = [];
+    try {
+      const response = await fetch(`${import.meta.env.BASE_URL}models.csv`);
+      const parsed = parseModelCsv(await response.text());
+      models = parsed.models;
+      if (parsed.errors.length) console.warn("Bundled catalog:", parsed.errors);
+    } catch (err) {
+      this.status = `Could not load bundled models.csv: ${String(err)}`;
+    }
+    const imported = loadImportedCsv();
+    if (imported) models = mergeCatalog(models, parseModelCsv(imported).models);
+    this.catalog = models;
+    await this.refreshReady();
+  }
+
+  private async refreshReady(): Promise<void> {
+    this.readyIds.clear();
+    for (const model of this.catalog) {
+      if (await this.store.isReady(model)) this.readyIds.add(model.id);
+    }
+  }
+
+  private activeModel(task: ModelTask): AudioModel | undefined {
+    const active = loadActiveModels()[task];
+    return this.catalog.find((m) => m.id === active)
+      ?? this.catalog.find((m) => m.task === task && isRunnable(m.engine));
+  }
+
+  // ---------- download policy ----------
+  private async ensureDownloaded(model: AudioModel): Promise<boolean> {
+    if (this.readyIds.has(model.id)) return true;
+    if (model.files.length === 0) {
+      this.status = `${model.name}: no verified download in catalog yet (see docs/research/model-catalog.md).`;
+      this.render();
+      return false;
+    }
+    const size = hasKnownSize(model) ? sizeLabel(totalSizeBytes(model)) : "unknown size";
+    if (this.settings.downloadPolicy === "never") {
+      this.status = `Downloads are off in Settings. ${model.name} is ${size}.`;
+      this.render();
+      return false;
+    }
+    if (this.settings.downloadPolicy === "ask") {
+      const ok = confirm(`Download ${model.name}?\n\nSize: ${size}\nLicense: ${model.license}\nFiles: ${model.files.map((f) => f.name).join(", ")}`);
+      if (!ok) return false;
+    }
+    this.abort = new AbortController();
+    try {
+      await this.store.download(model, (done, total, fileName) => {
+        this.status = `Downloading ${model.name} — ${fileName}: ${sizeLabel(done)}${total ? ` / ${sizeLabel(total)}` : ""}`;
+        this.renderStatus();
+      }, this.abort.signal);
+      this.readyIds.add(model.id);
+      this.status = `${model.name} downloaded and verified.`;
+      return true;
+    } catch (err) {
+      this.status = `Download failed: ${err instanceof Error ? err.message : String(err)}`;
+      return false;
+    } finally {
+      this.render();
+    }
+  }
+
+  // ---------- rendering ----------
+  private renderStatus(): void {
+    const node = this.root.querySelector(".status");
+    if (node) node.textContent = this.status;
+  }
+
+  private render(): void {
+    this.root.replaceChildren();
+    const header = el("header", "app-header");
+    header.append(el("h1", "", "out-of-pitch"), el("p", "tagline", "models · stems · pitch — local in your browser"));
+    const nav = el("nav", "tabs");
+    (["studio", "library", "youtube", "settings"] as View[]).forEach((view) => {
+      const button = el("button", view === this.view ? "tab active" : "tab", view[0].toUpperCase() + view.slice(1));
+      button.onclick = () => { this.view = view; this.render(); };
+      nav.append(button);
+    });
+    const main = el("main");
+    if (this.view === "studio") main.append(this.studioView());
+    if (this.view === "library") main.append(this.libraryView());
+    if (this.view === "youtube") main.append(this.youtubeView());
+    if (this.view === "settings") main.append(this.settingsView());
+    const status = el("div", "status", this.status);
+    status.setAttribute("role", "status");
+    this.root.append(header, nav, status, main);
+  }
+
+  // ---------- Studio ----------
+  private studioView(): HTMLElement {
+    const section = el("section", "card");
+    section.append(el("h2", "", "Studio — separate, then pitch each stem"));
+
+    const upload = el("input");
+    upload.type = "file";
+    upload.accept = "audio/*,.wav,.mp3,.flac,.ogg,.opus,.m4a,.webm";
+    upload.onchange = async () => {
+      const file = upload.files?.[0];
+      if (!file) return;
+      this.status = `Decoding ${file.name}…`;
+      this.render();
+      try {
+        this.source = await decodeAudioFile(file, file.name, `upload · ${sizeLabel(file.size)}`);
+        this.stems = [];
+        this.status = `Loaded ${file.name}: ${this.source.durationSec.toFixed(1)}s, decoded to 44.1 kHz stereo.`;
+      } catch (err) {
+        this.status = `Could not decode that file: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      this.render();
+    };
+    const uploadLabel = el("label", "field", "Upload music file");
+    uploadLabel.append(upload);
+    section.append(uploadLabel);
+
+    if (this.source) {
+      section.append(el("p", "meta", `${this.source.title} · ${this.source.origin} · ${this.source.durationSec.toFixed(1)}s @ ${(this.source.sampleRate / 1000).toFixed(1)} kHz`));
+    }
+
+    const separationModels = this.catalog.filter((m) => m.task === "separation");
+    const select = el("select");
+    for (const model of separationModels) {
+      const option = el("option", "", `${model.name} — ${hasKnownSize(model) ? sizeLabel(totalSizeBytes(model)) : "size unknown"}${isRunnable(model.engine) ? "" : " (engine pending)"}${this.readyIds.has(model.id) ? " · downloaded" : ""}`);
+      option.value = model.id;
+      option.disabled = !isRunnable(model.engine);
+      select.append(option);
+    }
+    const active = this.activeModel("separation");
+    if (active) select.value = active.id;
+    const modelLabel = el("label", "field", "Separation model");
+    modelLabel.append(select);
+    section.append(modelLabel);
+
+    const separate = el("button", "primary", "Separate into stems");
+    separate.disabled = !this.source;
+    separate.onclick = () => void this.runSeparation(select.value);
+    const cancel = el("button", "", "Cancel");
+    cancel.onclick = () => this.abort?.abort();
+    const row = el("div", "row");
+    row.append(separate, cancel);
+    section.append(row);
+
+    if (this.stems.length) section.append(this.stemMixer());
+    return section;
+  }
+
+  private async runSeparation(modelId: string): Promise<void> {
+    const model = this.catalog.find((m) => m.id === modelId);
+    if (!model || !this.source || !model.engine) return;
+    if (!(await this.ensureDownloaded(model))) return;
+    setActiveModel("separation", model.id);
+    this.abort = new AbortController();
+    this.status = `Separating with ${model.name}… (first run also downloads ONNX Runtime)`;
+    this.render();
+    let engine;
+    try {
+      engine = await ENGINE_FACTORIES[model.engine](model, this.store);
+      const stems = await engine.separate(this.source.pcm, this.source.sampleRate, (fraction) => {
+        this.status = `Separating with ${model.name}… ${Math.round(fraction * 100)}%`;
+        this.renderStatus();
+      }, this.abort.signal);
+      this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, muted: false, rendered: null }));
+      this.status = `Stems ready: ${stems.map((s) => s.name).join(", ")}. Pitch each one below.`;
+    } catch (err) {
+      this.status = `Separation failed: ${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      await engine?.dispose().catch(() => undefined);
+      this.render();
+    }
+  }
+
+  private stemMixer(): HTMLElement {
+    const wrap = el("div", "mixer");
+    wrap.append(el("h3", "", "Stems"));
+    for (const state of this.stems) {
+      const row = el("div", "stem-row");
+      row.append(el("strong", "", state.stem.name));
+      const pitch = el("input");
+      pitch.type = "range";
+      pitch.min = "-12";
+      pitch.max = "12";
+      pitch.step = "1";
+      pitch.value = String(state.semitones);
+      const pitchLabel = el("span", "pitch-label", `${state.semitones > 0 ? "+" : ""}${state.semitones} st`);
+      pitch.oninput = () => {
+        state.semitones = Number(pitch.value);
+        state.rendered = null;
+        pitchLabel.textContent = `${state.semitones > 0 ? "+" : ""}${state.semitones} st`;
+      };
+      const gain = el("input");
+      gain.type = "range";
+      gain.min = "0";
+      gain.max = "200";
+      gain.value = String(state.gain * 100);
+      gain.oninput = () => { state.gain = Number(gain.value) / 100; };
+      const mute = el("button", "", state.muted ? "Unmute" : "Mute");
+      mute.onclick = () => { state.muted = !state.muted; this.render(); };
+      const exportStem = el("button", "", "Export WAV");
+      exportStem.onclick = () => {
+        const pcm = this.renderStem(state);
+        downloadBlob(encodeWav(pcm, state.stem.sampleRate), `${state.stem.name}${state.semitones ? `_${state.semitones}st` : ""}.wav`);
+      };
+      row.append(el("label", "", "pitch"), pitch, pitchLabel, el("label", "", "gain"), gain, mute, exportStem);
+      wrap.append(row);
+    }
+    const controls = el("div", "row");
+    const play = el("button", "primary", "Play stems together");
+    play.onclick = () => void this.playStems();
+    const stop = el("button", "", "Stop");
+    stop.onclick = () => this.stopStems();
+    const exportMix = el("button", "", "Export mix WAV");
+    exportMix.onclick = () => {
+      const frames = this.stems[0].stem.pcm.length;
+      const mix = new Float32Array(frames);
+      for (const state of this.stems) {
+        if (state.muted) continue;
+        const pcm = this.renderStem(state);
+        for (let i = 0; i < frames; i++) mix[i] += pcm[i] * state.gain;
+      }
+      downloadBlob(encodeWav(mix, this.stems[0].stem.sampleRate), "mix.wav");
+    };
+    controls.append(play, stop, exportMix);
+    wrap.append(controls);
+    return wrap;
+  }
+
+  private renderStem(state: StemState): Float32Array {
+    if (!state.rendered) {
+      state.rendered = state.semitones === 0 ? state.stem.pcm : pitchShiftStereo(state.stem.pcm, state.semitones);
+    }
+    return state.rendered;
+  }
+
+  private async playStems(): Promise<void> {
+    this.stopStems();
+    this.audioCtx ??= new AudioContext({ sampleRate: 44100 });
+    await this.audioCtx.resume();
+    const startAt = this.audioCtx.currentTime + 0.1;
+    for (const state of this.stems) {
+      if (state.muted) continue;
+      const pcm = this.renderStem(state);
+      const frames = pcm.length / 2;
+      const buffer = this.audioCtx.createBuffer(2, frames, state.stem.sampleRate);
+      for (let ch = 0; ch < 2; ch++) {
+        const data = buffer.getChannelData(ch);
+        for (let i = 0; i < frames; i++) data[i] = pcm[i * 2 + ch];
+      }
+      const node = this.audioCtx.createBufferSource();
+      node.buffer = buffer;
+      const gainNode = this.audioCtx.createGain();
+      gainNode.gain.value = state.gain;
+      node.connect(gainNode).connect(this.audioCtx.destination);
+      node.start(startAt);
+      this.playing.push(node);
+    }
+  }
+
+  private stopStems(): void {
+    for (const node of this.playing) { try { node.stop(); } catch { /* already stopped */ } }
+    this.playing = [];
+  }
+
+  // ---------- Library ----------
+  private libraryView(): HTMLElement {
+    const section = el("section", "card");
+    section.append(el("h2", "", "Model library"));
+    section.append(el("p", "meta",
+      `${this.catalog.length} models · downloads ${this.store.persistent ? "persist in OPFS" : "are session-only (no OPFS in this browser)"} · policy: ${this.settings.downloadPolicy}`));
+
+    const search = el("input");
+    search.type = "search";
+    search.placeholder = "Search models (name, task, license, stem…)";
+    const taskSelect = el("select");
+    const all = el("option", "", "All tasks");
+    all.value = "all";
+    taskSelect.append(all);
+    (Object.keys(TASK_LABELS) as ModelTask[]).forEach((task) => {
+      const option = el("option", "", TASK_LABELS[task]);
+      option.value = task;
+      taskSelect.append(option);
+    });
+    const list = el("div", "model-list");
+    const drawList = () => {
+      list.replaceChildren();
+      const models = searchModels(this.catalog, search.value, taskSelect.value as ModelTask | "all");
+      if (!models.length) list.append(el("p", "meta", "No models match."));
+      for (const model of models) list.append(this.modelCard(model));
+    };
+    search.oninput = drawList;
+    taskSelect.onchange = drawList;
+    const controls = el("div", "row");
+    controls.append(search, taskSelect);
+    section.append(controls, list);
+
+    section.append(el("h3", "", "Import model CSV"));
+    section.append(el("p", "meta",
+      "Columns: id,name,task,runtime,license,engine,sample_rate,stems,homepage,description,files,notes. " +
+      "Imported rows merge by id. Download policy in Settings decides whether files download automatically, ask first, or never."));
+    const csvFile = el("input");
+    csvFile.type = "file";
+    csvFile.accept = ".csv,text/csv";
+    csvFile.onchange = async () => {
+      const file = csvFile.files?.[0];
+      if (file) await this.importCsv(await file.text());
+    };
+    const csvText = el("textarea");
+    csvText.placeholder = "…or paste CSV here";
+    csvText.rows = 5;
+    const importButton = el("button", "", "Import pasted CSV");
+    importButton.onclick = () => void this.importCsv(csvText.value);
+    const exportButton = el("button", "", "Download current catalog CSV");
+    exportButton.onclick = async () => {
+      const response = await fetch(`${import.meta.env.BASE_URL}models.csv`);
+      downloadBlob(new Blob([await response.text()], { type: "text/csv" }), "models.csv");
+    };
+    section.append(csvFile, csvText, importButton, exportButton);
+    drawList();
+    return section;
+  }
+
+  private async importCsv(csv: string): Promise<void> {
+    const parsed = parseModelCsv(csv);
+    if (!parsed.models.length) {
+      this.status = `CSV import failed: ${parsed.errors.join(" ") || "no models parsed."}`;
+      this.render();
+      return;
+    }
+    saveImportedCsv(csv);
+    this.catalog = mergeCatalog(this.catalog, parsed.models);
+    await this.refreshReady();
+    this.status = `Imported ${parsed.models.length} models.${parsed.errors.length ? ` Warnings: ${parsed.errors.join(" ")}` : ""}`;
+    this.render();
+    // Honor the download policy for newly imported downloadable models.
+    const downloadable = parsed.models.filter((m) => m.files.length && !this.readyIds.has(m.id));
+    if (downloadable.length && this.settings.downloadPolicy === "always") {
+      for (const model of downloadable) await this.ensureDownloaded(model);
+    } else if (downloadable.length && this.settings.downloadPolicy === "ask") {
+      const total = downloadable.reduce((sum, m) => sum + totalSizeBytes(m), 0);
+      const known = downloadable.every(hasKnownSize);
+      if (confirm(`Download ${downloadable.length} imported model(s) now?\nTotal: ${known ? sizeLabel(total) : "unknown (some sizes missing)"}`)) {
+        for (const model of downloadable) {
+          if (await this.ensureDownloaded(model)) continue;
+          break;
+        }
+      }
+    }
+  }
+
+  private modelCard(model: AudioModel): HTMLElement {
+    const card = el("article", "model-card");
+    const ready = this.readyIds.has(model.id);
+    const active = loadActiveModels()[model.task] === model.id;
+    card.append(el("h4", "", model.name));
+    card.append(el("p", "meta",
+      `${TASK_LABELS[model.task]} · ${model.runtime}${isRunnable(model.engine) ? " · runnable here" : " · engine pending"} · ` +
+      `${hasKnownSize(model) ? sizeLabel(totalSizeBytes(model)) : "size unknown"} · ${model.license}` +
+      `${model.sampleRate ? ` · ${(model.sampleRate / 1000).toFixed(1)} kHz` : ""}` +
+      `${model.stems?.length ? ` · stems: ${model.stems.join("/")}` : ""}` +
+      `${ready ? " · ● downloaded" : ""}${active ? " · ACTIVE" : ""}`));
+    if (model.description) card.append(el("p", "", model.description));
+    if (model.notes) card.append(el("p", "meta", model.notes));
+    const row = el("div", "row");
+    if (model.files.length && !ready) {
+      const download = el("button", "", `Download (${hasKnownSize(model) ? sizeLabel(totalSizeBytes(model)) : "size unknown"})`);
+      download.onclick = () => void this.ensureDownloaded(model);
+      row.append(download);
+    }
+    if (ready) {
+      const remove = el("button", "", "Delete download");
+      remove.onclick = async () => {
+        await this.store.deleteModel(model);
+        this.readyIds.delete(model.id);
+        this.status = `${model.name} deleted.`;
+        this.render();
+      };
+      row.append(remove);
+    }
+    if (!active) {
+      const setActive = el("button", "", `Use for ${TASK_LABELS[model.task]}`);
+      setActive.onclick = () => {
+        setActiveModel(model.task, model.id);
+        this.status = `${model.name} is now the active ${TASK_LABELS[model.task]} model.`;
+        this.render();
+      };
+      row.append(setActive);
+    }
+    if (model.homepage) {
+      const link = el("a", "", "Homepage");
+      link.href = model.homepage;
+      link.target = "_blank";
+      link.rel = "noreferrer";
+      row.append(link);
+    }
+    card.append(row);
+    return card;
+  }
+
+  // ---------- YouTube ----------
+  private youtubeView(): HTMLElement {
+    const section = el("section", "card");
+    section.append(el("h2", "", "YouTube source (via companion)"));
+    section.append(el("p", "meta",
+      "YouTube is the one thing this PWA depends on outside itself: a browser cannot fetch YouTube audio directly, " +
+      "so a small local companion lists the same audio sources Grayjay's YouTube plugin exposes — codec, bitrate, " +
+      "sample rate, size — and you choose. Start it with `npm run companion`. Uploads, models, separation and pitch need no companion."));
+    const urlInput = el("input");
+    urlInput.type = "url";
+    urlInput.placeholder = "https://www.youtube.com/watch?v=…";
+    const listButton = el("button", "primary", "List audio formats");
+    const results = el("div");
+    listButton.onclick = async () => {
+      this.status = "Asking companion for audio formats…";
+      this.renderStatus();
+      try {
+        const { title, durationSec, formats } = await fetchYoutubeFormats(this.settings.companionUrl, urlInput.value.trim());
+        this.status = `${title} (${durationSec.toFixed(0)}s): ${formats.length} audio formats. Higher bitrate = better separation input.`;
+        results.replaceChildren(this.formatTable(title, rankFormats(formats)));
+      } catch (err) {
+        this.status = err instanceof Error ? err.message : String(err);
+      }
+      this.renderStatus();
+    };
+    const row = el("div", "row");
+    row.append(urlInput, listButton);
+    section.append(row, results);
+    return section;
+  }
+
+  private formatTable(title: string, formats: AudioFormatOption[]): HTMLElement {
+    const table = el("table", "formats");
+    const head = el("tr");
+    ["Codec", "Container", "Bitrate", "Sample rate", "Size", "Language", ""].forEach((h) => head.append(el("th", "", h)));
+    table.append(head);
+    for (const format of formats) {
+      const row = el("tr");
+      row.append(
+        el("td", "", format.codec),
+        el("td", "", format.container),
+        el("td", "", `${format.bitrateKbps} kbps`),
+        el("td", "", `${(format.sampleRateHz / 1000).toFixed(1)} kHz`),
+        el("td", "", format.sizeBytes ? sizeLabel(format.sizeBytes) : "unknown"),
+        el("td", "", `${format.language ?? ""}${format.original ? " (original)" : ""}`),
+      );
+      const use = el("button", "", "Use this");
+      use.onclick = async () => {
+        this.status = `Downloading ${format.codec} ${format.bitrateKbps} kbps…`;
+        this.renderStatus();
+        try {
+          const blob = await downloadYoutubeAudio(this.settings.companionUrl, format, (done, total) => {
+            this.status = `Downloading audio… ${sizeLabel(done)}${total ? ` / ${sizeLabel(total)}` : ""}`;
+            this.renderStatus();
+          });
+          this.source = await decodeAudioFile(blob, title,
+            `YouTube · ${format.codec}/${format.container} · ${format.bitrateKbps} kbps · ${(format.sampleRateHz / 1000).toFixed(1)} kHz · ${sizeLabel(blob.size)}`);
+          this.stems = [];
+          this.view = "studio";
+          this.status = `Loaded from YouTube at ${format.bitrateKbps} kbps. Choose a separation model.`;
+        } catch (err) {
+          this.status = `Download failed: ${err instanceof Error ? err.message : String(err)}`;
+        }
+        this.render();
+      };
+      const cell = el("td");
+      cell.append(use);
+      row.append(cell);
+      table.append(row);
+    }
+    return table;
+  }
+
+  // ---------- Settings ----------
+  private settingsView(): HTMLElement {
+    const section = el("section", "card");
+    section.append(el("h2", "", "Settings"));
+    const policy = el("select");
+    ([["ask", "Ask before downloading models (show size first)"],
+      ["always", "Download automatically"],
+      ["never", "Never download"]] as const).forEach(([value, label]) => {
+      const option = el("option", "", label);
+      option.value = value;
+      policy.append(option);
+    });
+    policy.value = this.settings.downloadPolicy;
+    policy.onchange = () => {
+      this.settings.downloadPolicy = policy.value as Settings["downloadPolicy"];
+      saveSettings(this.settings);
+      this.status = `Download policy: ${policy.value}.`;
+      this.render();
+    };
+    const policyLabel = el("label", "field", "Model downloads");
+    policyLabel.append(policy);
+    section.append(policyLabel);
+
+    const companion = el("input");
+    companion.type = "url";
+    companion.value = this.settings.companionUrl;
+    companion.onchange = () => {
+      this.settings.companionUrl = companion.value.trim();
+      saveSettings(this.settings);
+    };
+    const companionLabel = el("label", "field", "Companion URL (YouTube source)");
+    companionLabel.append(companion);
+    section.append(companionLabel);
+
+    const storage = el("p", "meta", "Storage: checking…");
+    void this.store.storageEstimate().then((est) => {
+      storage.textContent = est
+        ? `Storage: ${sizeLabel(est.usage)} used of ${sizeLabel(est.quota)} quota (models in OPFS).`
+        : "Storage estimate unavailable in this browser.";
+    });
+    section.append(storage);
+    section.append(el("p", "meta",
+      "Active model per task is chosen in the Library (\"Use for …\"). Separation runs locally via ONNX Runtime Web " +
+      "(WebGPU when available, WASM otherwise). Pitch uses the built-in phase vocoder; Rubber Band is catalogued " +
+      "pending its GPL/commercial license decision."));
+    return section;
+  }
+}

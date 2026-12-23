@@ -1,0 +1,91 @@
+import type { AudioModel } from "../types";
+import type { ModelStore } from "../storage/modelStore";
+import { deinterleave, interleave, istft, stft } from "../audio/stft";
+import { SegmentedEngine } from "./engine";
+import { createSession, runModel, type OrtSession } from "./ort";
+
+/**
+ * UVR MDX-Net Voc_FT, ported from the Grayjay fork: complex-spectrogram
+ * model, input [1,4,3072,256], n_fft 7680, hop 1024 @44.1 kHz.
+ * Vocals = model output x compensate; accompaniment = mix - vocals.
+ */
+const N_FFT = 7680;
+const HOP = 1024;
+const DIM_F = 3072;
+const DIM_T = 256;
+const COMPENSATE = 1.021;
+
+class MdxEngine extends SegmentedEngine {
+  readonly modelId: string;
+  protected readonly segmentSamples = DIM_T * HOP;
+
+  constructor(modelId: string, private readonly session: OrtSession) {
+    super();
+    this.modelId = modelId;
+  }
+
+  protected async separateSegment(segment: Float32Array): Promise<Map<string, Float32Array>> {
+    const frames = segment.length / 2;
+    const paddedLength = (DIM_T - 1) * HOP + N_FFT;
+    const channels = deinterleave(segment, paddedLength);
+    const specs = channels.map((ch) => stft(ch, N_FFT, HOP));
+    const input = new Float32Array(4 * DIM_F * DIM_T);
+    for (let ch = 0; ch < 2; ch++) {
+      for (let frame = 0; frame < DIM_T; frame++) {
+        const spec = specs[ch][frame];
+        if (!spec) continue;
+        for (let bin = 0; bin < DIM_F; bin++) {
+          input[((ch * 2) * DIM_F + bin) * DIM_T + frame] = spec[bin * 2];
+          input[((ch * 2 + 1) * DIM_F + bin) * DIM_T + frame] = spec[bin * 2 + 1];
+        }
+      }
+    }
+    const output = await runModel(this.session, input, [1, 4, DIM_F, DIM_T]);
+    if (output.length < input.length) throw new Error("MDX model returned unexpected output size.");
+    const vocalChannels: Float32Array[] = [];
+    const accompChannels: Float32Array[] = [];
+    for (let ch = 0; ch < 2; ch++) {
+      const vocalSpec: Float32Array[] = [];
+      const accompSpec: Float32Array[] = [];
+      for (let frame = 0; frame < DIM_T; frame++) {
+        const spec = specs[ch][frame];
+        const vSpec = new Float32Array((N_FFT / 2 + 1) * 2);
+        const aSpec = new Float32Array((N_FFT / 2 + 1) * 2);
+        for (let bin = 0; bin <= N_FFT / 2; bin++) {
+          const mixRe = spec ? spec[bin * 2] : 0;
+          const mixIm = spec ? spec[bin * 2 + 1] : 0;
+          let vocRe = 0;
+          let vocIm = 0;
+          if (bin < DIM_F) {
+            vocRe = output[((ch * 2) * DIM_F + bin) * DIM_T + frame] * COMPENSATE;
+            vocIm = output[((ch * 2 + 1) * DIM_F + bin) * DIM_T + frame] * COMPENSATE;
+          }
+          vSpec[bin * 2] = vocRe;
+          vSpec[bin * 2 + 1] = vocIm;
+          aSpec[bin * 2] = mixRe - vocRe;
+          aSpec[bin * 2 + 1] = mixIm - vocIm;
+        }
+        vocalSpec.push(vSpec);
+        accompSpec.push(aSpec);
+      }
+      vocalChannels.push(istft(vocalSpec, N_FFT, HOP, this.segmentSamples));
+      accompChannels.push(istft(accompSpec, N_FFT, HOP, this.segmentSamples));
+    }
+    return new Map([
+      ["vocals", interleave(vocalChannels[0], vocalChannels[1], frames)],
+      ["accompaniment", interleave(accompChannels[0], accompChannels[1], frames)],
+    ]);
+  }
+
+  async dispose(): Promise<void> {
+    await this.session.release().catch(() => undefined);
+  }
+}
+
+export async function createMdxEngine(model: AudioModel, store: ModelStore): Promise<MdxEngine> {
+  const file = model.files.find((f) => f.name.endsWith(".onnx")) ?? model.files[0];
+  if (!file) throw new Error(`${model.name}: no model file in catalog.`);
+  const bytes = await store.readFile(model.id, file.name);
+  if (!bytes) throw new Error(`${model.name} is not downloaded yet.`);
+  return new MdxEngine(model.id, await createSession(bytes));
+}

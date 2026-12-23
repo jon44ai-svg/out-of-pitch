@@ -1,0 +1,81 @@
+/** Shared domain types. One responsibility each; engines/storage/UI depend on these, not on each other. */
+
+export type ModelTask =
+  | "separation"
+  | "voice-conversion"
+  | "pitch-dsp"
+  | "generation"
+  | "prompt-isolation";
+
+/** Where a model can actually run today. `catalog` = listed/managed, not yet runnable here. */
+export type RuntimeClass = "browser" | "companion" | "catalog";
+
+export interface ModelFile {
+  name: string;
+  url: string;
+  /** Exact bytes; 0 = unknown (UI must say so, never guess). */
+  sizeBytes: number;
+  sha256?: string;
+}
+
+export interface AudioModel {
+  id: string;
+  name: string;
+  task: ModelTask;
+  description: string;
+  runtime: RuntimeClass;
+  license: string;
+  homepage: string;
+  /** Engine key in src/engines, when runnable. */
+  engine?: string;
+  sampleRate?: number;
+  stems?: string[];
+  files: ModelFile[];
+  notes?: string;
+}
+
+export function totalSizeBytes(model: AudioModel): number {
+  return model.files.reduce((sum, f) => sum + f.sizeBytes, 0);
+}
+
+export function hasKnownSize(model: AudioModel): boolean {
+  return model.files.length > 0 && model.files.every((f) => f.sizeBytes > 0);
+}
+
+/** Human size in MiB (matches the Grayjay fork's labels). */
+export function sizeLabel(bytes: number): string {
+  if (bytes <= 0) return "size unknown";
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KiB`;
+  return `${bytes} B`;
+}
+
+export interface Stem {
+  name: string;
+  /** Interleaved stereo float PCM in [-1, 1]. */
+  pcm: Float32Array;
+  sampleRate: number;
+}
+
+export interface SourceAudio {
+  title: string;
+  /** Interleaved stereo float PCM at `sampleRate`. */
+  pcm: Float32Array;
+  sampleRate: number;
+  durationSec: number;
+  /** Provenance shown to the user: file name / container / codec / bitrate. */
+  origin: string;
+}
+
+export interface AudioFormatOption {
+  id: string;
+  container: string;
+  codec: string;
+  bitrateKbps: number;
+  sampleRateHz: number;
+  sizeBytes: number;
+  url: string;
+  language?: string;
+  original?: boolean;
+}
