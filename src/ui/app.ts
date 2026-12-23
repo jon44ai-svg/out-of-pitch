@@ -505,13 +505,14 @@ export class App {
       this.status = `Separating "${source.title}" with ${model.name}…`;
       this.renderStatus();
       this.separationStartedAt = performance.now();
-      this.addLog("separation", `start ${model.name} heaviness=${this.settings.heaviness} song="${source.title}"`);
+      const runHeaviness = this.settings.heaviness;
+      this.addLog("separation", `start ${model.name} heaviness=${runHeaviness} song="${source.title}"`);
       const stems = await engine.separate(source.pcm, source.sampleRate, (fraction) => {
         const elapsed = (performance.now() - this.separationStartedAt) / 1000;
         const eta = fraction > 0.02 ? ` · ~${Math.ceil(elapsed / fraction - elapsed)}s left` : "";
-        this.status = `Separating with ${model.name} (${this.settings.heaviness})… ${Math.round(fraction * 100)}% · ${elapsed.toFixed(0)}s${eta}`;
+        this.status = `Separating with ${model.name} (${runHeaviness})… ${Math.round(fraction * 100)}% · ${elapsed.toFixed(0)}s${eta}`;
         this.renderStatus();
-      }, this.abort.signal, { heaviness: this.settings.heaviness });
+      }, this.abort.signal, { heaviness: runHeaviness });
       this.addLog("separation", `done ${model.name} in ${((performance.now() - this.separationStartedAt) / 1000).toFixed(1)}s`);
       this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, muted: false, detached: false, rendered: null }));
       this.status = `Stems ready: ${stems.map((s) => s.name).join(", ")}. Pitch each one below.`;
@@ -1148,7 +1149,7 @@ export class App {
             { value: "max", label: "Max — fastest, hogs phone", hint: "full overlap, no yielding" },
           ],
           onChange: (v) => { this.settings.heaviness = v as Settings["heaviness"]; saveSettings(this.settings); this.addLog("settings", `heaviness=${v}`); this.render(); } });
-        const label = el("div", "field", "Generation heaviness"); label.append(picker); box.append(label);
+        const label = el("div", "field", "Generation heaviness (applies to next separation)"); label.append(picker); box.append(label);
         const mode = createPicker({ ariaLabel: "Compute mode", value: this.settings.computeMode, placeholder: "Compute mode",
           options: [
             { value: "local", label: "This device (browser)", hint: "separation runs locally, no server needed" },
