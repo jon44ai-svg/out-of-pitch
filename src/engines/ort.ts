@@ -69,8 +69,14 @@ export async function createSession(modelBytes: ArrayBuffer): Promise<OrtSession
     const ort = await loadOrt();
     const providers = currentCapabilities().providers;
     try {
-      return await ort.InferenceSession.create(modelBytes, { executionProviders: providers });
+      const session = await ort.InferenceSession.create(modelBytes, {
+        executionProviders: providers,
+        graphOptimizationLevel: "all",
+      });
+      console.info(`[out-of-pitch] ORT providers: ${providers.join(",")}`);
+      return session;
     } catch {
+      console.warn("[out-of-pitch] WebGPU session failed, falling back to WASM");
       return ort.InferenceSession.create(modelBytes, { executionProviders: ["wasm"] });
     }
   });

@@ -167,7 +167,7 @@ const server = createServer(async (req, res) => {
         ok: true, youtube: true, suggest: true,
         separation: !!sep,
         separationEngine: sep ? "audio-separator (native)" : null,
-        hint: sep ? null : "Install native separation: uv tool install audio-separator (or pip install audio-separator)",
+        hint: sep ? null : "Native separation needs a computer/server companion: uv tool install audio-separator there (torch has no Android wheels, so phone Termux cannot run it)",
       });
     }
     if (url.pathname === "/separate" && req.method === "POST") {
@@ -175,7 +175,7 @@ const server = createServer(async (req, res) => {
       // audio-separator (UVR models, native CPU/GPU), returns stem WAVs as
       // multipart-ish JSON with base64 (simple, localhost-only).
       const sep = await which("audio-separator");
-      if (!sep) return json(res, 501, { error: "Native separation not installed on companion. Run: uv tool install audio-separator" });
+      if (!sep) return json(res, 501, { error: "Native separation not installed. Run companion on a computer/server and: uv tool install audio-separator (torch has no Android wheels)" });
       const model = url.searchParams.get("model") || "UVR-MDX-NET-Inst_HQ_3.onnx";
       const chunks = []; for await (const c of req) chunks.push(c);
       const { mkdtemp, writeFile, readdir, readFile, rm } = await import("node:fs/promises");
