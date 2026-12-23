@@ -15,7 +15,7 @@ Releases as `out-of-pitch-v<version>.apk`).
 | 3 | Quality tier: RoFormer / HTDemucs | **#3a shipped v0.7.16** — HTDemucs single via companion (allowlist, heaviness shifts, first-run ~80 MB on companion, scientific-only label kept); **#3b Mel-Band Kim pending** companion job API (progress/cancel) before its ~913 MB / 10-15 min eco runs; BS-RoFormer viperx skipped (unlicensed) |
 | 4 | Waveform + loop region | **Shipped v0.7.17** — canvas peaks per stem + original (OPFS-cached), drag-select/edge-adjust/tap-seek/double-tap-clear, Set A/B + Loop region toggle, synced playheads; plus native-app wording in the APK |
 | 5 | Project save/load | **Shipped v0.7.18** — Save/Update project under the mixer, stems as 16-bit WAV in OPFS projects/<id>/ with size shown, mixer + loop region in meta index; Projects list in Songs tab (Load/Delete), original restored from Saved songs or stems-only with honest status; phone round-trip retest pending |
-| 6 | Companion auto-discovery / embedded | Find the localhost companion without manual URL; longer term embed it (APK) |
+| 6 | Companion auto-discovery / embedded | **Discovery shipped v0.7.19** — configured URL + loopback 8787-8790 probed in parallel on start / Settings Find companion, identity-checked, found URL persists; plus APK self-update offer from GitHub Releases and clean model-size text. **#6b embedded companion in APK pending** (Termux RUN_COMMAND / native work) |
 | 7 | Key/BPM, auto-transpose, tempo | Detect key/tempo, transpose stems to a target key, tempo change |
 | 8 | MDX variants + KARA_2 | Inst_HQ_3 / Kim_Vocal_2 via existing MDX engine; KARA_2 lead/backing split |
 | 9 | Real-time pitch preview | Hear pitch changes while dragging, not only on release |

@@ -32,6 +32,14 @@ img, input, textarea, select, table { max-width: 100%; }
 }
 .tab.active { background: var(--accent); color: #1a1230; font-weight: 700; }
 .status { min-height: 1.4em; color: var(--accent-2); margin: 8px 0; }
+.update-offer {
+  display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  background: var(--surface-2); color: var(--text);
+  border: 1px solid var(--accent); border-radius: 12px;
+  padding: 10px 14px; margin: 8px 0;
+}
+.update-offer span { flex: 1; }
+.update-offer button { flex: none; }
 .card {
   background: var(--surface); border: 1px solid var(--border);
   border-radius: 16px; padding: 20px;

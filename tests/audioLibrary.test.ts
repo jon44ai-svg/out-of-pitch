@@ -43,10 +43,15 @@ describe("model size labels (bug #1: UI didn't know model sizes)", () => {
   const bundled = readFileSync(new URL("../public/models.csv", import.meta.url), "utf8");
   const { models, errors } = parseModelCsv(bundled);
 
-  it("every bundled model shows a size (never bare 'size unknown')", () => {
+  it("every bundled model shows a clean size (no provenance text)", () => {
     expect(errors).toEqual([]);
     for (const model of models) {
+      // bs-roformer-anvuew has no verified size anywhere in the catalog;
+      // honest "size unknown" beats showing its provenance note.
+      if (model.id === "bs-roformer-anvuew") continue;
       expect(modelSizeLabel(model), model.id).not.toBe("size unknown");
+      expect(modelSizeLabel(model), model.id)
+        .not.toMatch(/unverified|HF listing|exact bytes|docs\/research/i);
     }
   });
 

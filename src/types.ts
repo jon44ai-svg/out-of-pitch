@@ -51,17 +51,48 @@ export function hasKnownSize(model: AudioModel): boolean {
 }
 
 /**
- * Size label for UI lists/selectors: exact total when every downloadable
- * file's bytes are known, else the catalogued approximate size, else the
- * short size note, else honestly "size unknown".
+ * Size label for UI lists/selectors: one clean number — exact total when
+ * every downloadable file's bytes are known, else the catalogued
+ * approximate size with "~", else honestly "size unknown". Provenance
+ * (sizeNote: "HF listing; exact bytes unverified", per-file breakdowns)
+ * stays in the catalog data, never in the UI (Jon 2026-12-24).
  */
 export function modelSizeLabel(model: AudioModel): string {
   if (hasKnownSize(model)) return sizeLabel(totalSizeBytes(model));
   if (model.sizeBytes && model.sizeBytes > 0) return `~${sizeLabel(model.sizeBytes)}`;
-  if (model.sizeNote) return model.sizeNote;
   const known = model.files.reduce((sum, f) => sum + f.sizeBytes, 0);
-  if (known > 0) return `${sizeLabel(known)} + unknown files`;
-  return "size unknown";
+  if (known > 0) return `~${sizeLabel(known)}`;
+  return cleanSizeNote(model.sizeNote) || "size unknown";
+}
+
+/**
+ * Display form of a catalog size note: drop parentheticals and trailing
+ * clauses ("~19.7 MB x 4 files (HF listing; exact bytes unverified)"
+ * is never shown — models with a numeric size don't reach here; this
+ * is only for notes like "size depends on trained voice model; …").
+ * Pure-provenance notes become "" (-> "size unknown").
+ */
+export function cleanSizeNote(note: string | undefined): string {
+  if (!note) return "";
+  const head = note.replace(/\([^)]*\)/g, "").split(/[;—]/)[0].trim();
+  if (/unverified|see docs|HF listing|exact bytes/i.test(head)) return "";
+  return head;
+}
+
+/**
+ * Catalog notes carry research provenance ("Exact bytes/sha256
+ * unverified (~66.8 MB).", "see docs/research/…") that means nothing in
+ * the app. Drop those sentences at display time; keep the rest.
+ * Returns "" when nothing user-relevant remains.
+ */
+export function cleanModelNote(note: string | undefined): string {
+  if (!note) return "";
+  const provenance = /unverified|sha256|HF listing|exact bytes|docs\/research|per-file/i;
+  return note
+    .split(/(?<=[.;])\s+/)
+    .filter((sentence) => !provenance.test(sentence))
+    .join(" ")
+    .trim();
 }
 
 /** Human size in MiB (matches the Grayjay fork's labels). */

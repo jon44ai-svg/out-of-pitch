@@ -194,8 +194,11 @@ export interface CompanionProbe {
 /**
  * Short-timeout /health probe for start-up auto-detection. Never throws:
  * unreachable (companion off, cleartext blocked, wrong URL) is a normal
- * answer, not an error. Requires the companion's own {ok:true} body so
- * some other localhost server cannot impersonate it.
+ * answer, not an error. The body must identify as the out-of-pitch
+ * companion ({ok:true, service:"out-of-pitch-companion", version}) so
+ * some other localhost server cannot impersonate it; a body naming a
+ * different service, or with neither service nor version, is rejected.
+ * (Very old companions predate the service field but report a version.)
  */
 export async function probeCompanion(
   companionUrl: string,
@@ -209,14 +212,94 @@ export async function probeCompanion(
       `${companionUrl.replace(/\/$/, "")}/health`, { signal: controller.signal });
     if (!response.ok) return { reachable: false };
     const body = await response.json().catch(() => null) as
-      { ok?: boolean; version?: string } | null;
+      { ok?: boolean; service?: string; version?: string } | null;
     if (!body?.ok) return { reachable: false };
+    if (body.service !== undefined && body.service !== "out-of-pitch-companion") {
+      return { reachable: false };
+    }
+    if (body.service === undefined && typeof body.version !== "string") {
+      return { reachable: false };
+    }
     return { reachable: true, version: body.version };
   } catch {
     return { reachable: false };
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Loopback URLs discovery scans, in preference order per port. */
+export function companionDiscoveryUrls(configuredUrl: string): string[] {
+  const urls = [configuredUrl.replace(/\/$/, "")];
+  for (const port of [8787, 8788, 8789, 8790]) {
+    urls.push(`http://127.0.0.1:${port}`, `http://localhost:${port}`);
+  }
+  return [...new Set(urls)];
+}
+
+export interface CompanionDiscovery {
+  /** The companion that answered, if any (configured URL wins ties). */
+  found?: { url: string; version?: string };
+  /** Every URL probed, for the log. */
+  probed: string[];
+}
+
+/**
+ * Roadmap #6: find the companion even when it runs on a neighbouring
+ * port (8787 taken -> companion picks another) or the configured URL
+ * says localhost while only 127.0.0.1 answers (or vice versa). All
+ * candidates probe in parallel with short timeouts; the configured
+ * URL is preferred when it answers, so a deliberate custom URL (LAN
+ * computer companion) is never replaced by a loopback one.
+ */
+export async function discoverCompanion(
+  configuredUrl: string,
+  probe: (url: string) => Promise<CompanionProbe> = (url) => probeCompanion(url, 1200),
+): Promise<CompanionDiscovery> {
+  const probed = companionDiscoveryUrls(configuredUrl);
+  const results = await Promise.all(probed.map(async (url) => ({ url, probe: await probe(url) })));
+  const hit = results.find((r) => r.probe.reachable);
+  return {
+    found: hit ? { url: hit.url, version: hit.probe.version } : undefined,
+    probed,
+  };
+}
+
+export interface DiscoveryDecision {
+  companionUrl: string;
+  urlChanged: boolean;
+  mode: "local" | "companion";
+  switched: boolean;
+  reason: string;
+}
+
+/**
+ * Apply a discovery result: a companion found at a new URL updates the
+ * configured URL (persisted by the caller); compute mode follows the
+ * same rule as auto-detect — explicit local is never overridden.
+ * Nothing found keeps the configured URL untouched.
+ */
+export function decideDiscovery(
+  configuredUrl: string,
+  current: "local" | "companion",
+  explicit: boolean | undefined,
+  discovery: CompanionDiscovery,
+): DiscoveryDecision {
+  const configured = configuredUrl.replace(/\/$/, "");
+  if (!discovery.found) {
+    return {
+      companionUrl: configured, urlChanged: false, mode: current,
+      switched: false, reason: "companion not found on localhost:8787-8790",
+    };
+  }
+  const mode = decideComputeMode(current, explicit, { reachable: true, version: discovery.found.version });
+  return {
+    companionUrl: discovery.found.url,
+    urlChanged: discovery.found.url !== configured,
+    mode: mode.mode,
+    switched: mode.switched,
+    reason: mode.reason,
+  };
 }
 
 export interface ComputeModeDecision {

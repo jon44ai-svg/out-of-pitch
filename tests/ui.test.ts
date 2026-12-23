@@ -43,7 +43,12 @@ describe("PWA shell (jsdom)", () => {
     const catalogued = options.find((o) => o.textContent?.includes("HTDemucs 6-stem"))!;
     expect(catalogued.disabled).toBe(true);
     expect(catalogued.textContent).toContain("engine not wired up yet");
-    expect(options.every((o) => !o.textContent?.includes("size unknown"))).toBe(true);
+    // Clean sizes everywhere (Jon: provenance text is not relevant);
+    // only BS-RoFormer anvuew honestly has no verified size.
+    expect(options.filter((o) => o.textContent?.includes("size unknown"))
+      .every((o) => o.textContent?.includes("anvuew"))).toBe(true);
+    expect(options.every((o) => !/unverified|HF listing|exact bytes/i.test(o.textContent ?? "")))
+      .toBe(true);
     // Spleeter 4-stem is runnable now (bug #3), not a dead entry.
     const spleeter4 = options.find((o) => o.textContent?.includes("Spleeter 4-stem"))!;
     expect(spleeter4.disabled).toBe(false);

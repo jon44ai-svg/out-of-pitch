@@ -8,15 +8,19 @@ import {
   saveImportedCsv, saveSettings, setActiveModel, type Settings,
 } from "../storage/modelStore";
 import type { AudioFormatOption, AudioModel, ModelTask, SourceAudio, Stem } from "../types";
-import { hasKnownSize, modelSizeLabel, sizeLabel, totalSizeBytes } from "../types";
+import { cleanModelNote, hasKnownSize, modelSizeLabel, sizeLabel, totalSizeBytes } from "../types";
 import {
   AudioLibrary, loadSelectedSongId, saveSelectedSongId, type SavedSong,
 } from "../storage/audioLibrary";
 import {
   downloadYoutubeAudio, fetchYoutubeFormats, formatDuration, formatViews,
-  decideComputeMode, fetchCapabilities, fetchSuggestions, isCompanionUnavailable, probeCompanion, rankFormats, separateViaCompanion, searchYoutube, type CompanionProbe, type YoutubeSearchResult,
+  decideDiscovery, discoverCompanion, fetchCapabilities, fetchSuggestions, isCompanionUnavailable, rankFormats, separateViaCompanion, searchYoutube, type CompanionProbe, type YoutubeSearchResult,
 } from "../youtube/companion";
 import { currentCapabilities } from "../runtime/capabilities";
+import {
+  decideUpdate, fetchLatestRelease, loadDismissedUpdateVersion,
+  saveDismissedUpdateVersion, type LatestRelease,
+} from "../runtime/selfUpdate";
 import { confirmDialog, createFileButton, createPicker } from "./controls";
 import { APP_VERSION } from "../version";
 import { configureOrtThreads, ortCacheState } from "../engines/ort";
@@ -140,8 +144,12 @@ export class App {
   private etaEstimator = new SegmentEtaEstimator();
   private perfConfig: PerfConfig = DEFAULT_PERF_CONFIG;
   private checkpoint: CheckpointMeta | null = loadCheckpointMeta();
-  /** Start-up companion probe result (null = still probing). */
-  private companionProbe: CompanionProbe | null = null;
+  /** Companion discovery result (null = still searching). */
+  private companionProbe: (CompanionProbe & { url?: string }) | null = null;
+  private companionSearching = false;
+  /** Newer release offered for self-update (APK banner), null = none. */
+  private updateOffer: LatestRelease | null = null;
+  private updateChecking = false;
   // Latest known progress, rendered by the 1 s heartbeat between the
   // engine's (possibly minutes-apart) segment callbacks.
   private progress = { label: "", fraction: null as number | null, segmentIndex: 0, segmentCount: 0 };
@@ -268,29 +276,96 @@ export class App {
     // Non-blocking: fresh APK/PWA storage defaults to local separation,
     // so a running companion must be found without hunting in Settings.
     void this.detectCompanion();
+    // APK self-update offer: once per launch, non-blocking, silent on
+    // network failure. The PWA updates via the service-worker banner.
+    if (this.nativeApp) void this.checkForUpdate(false);
   }
 
   /**
-   * Probe the companion once on start. Reachable + no explicit compute
-   * mode choice -> switch to companion and say so. Explicit local is
-   * kept (log only). Result is always logged for Jon's log export.
+   * Check GitHub Releases for a newer version. Auto-check (APK start)
+   * only surfaces the dismissible banner and stays silent otherwise;
+   * manual check (Settings) always reports the outcome.
    */
-  private async detectCompanion(): Promise<void> {
-    const probe = await probeCompanion(this.settings.companionUrl);
-    this.companionProbe = probe;
-    const decision = decideComputeMode(
-      this.settings.computeMode, this.settings.computeModeExplicit, probe);
-    this.addLog("companion",
-      `probe ${this.settings.companionUrl} reachable=${probe.reachable}` +
-      `${probe.version ? ` version=${probe.version}` : ""} mode=${decision.mode} (${decision.reason})`);
-    if (decision.switched) {
-      this.settings.computeMode = decision.mode;
-      saveSettings(this.settings);
-      this.status = `Companion detected (v${probe.version ?? "?"}) — separation will run there. ` +
-        `Change it in Settings > Where separation runs.`;
-      this.render();
-    } else if (this.view === "settings") {
-      this.render();
+  private async checkForUpdate(manual: boolean): Promise<void> {
+    if (this.updateChecking) return;
+    this.updateChecking = true;
+    if (manual) this.render();
+    try {
+      const release = await fetchLatestRelease();
+      const decision = decideUpdate(APP_VERSION, release, loadDismissedUpdateVersion());
+      this.addLog("app",
+        `update check current=v${APP_VERSION} latest=${release ? `v${release.version}` : "none"} ` +
+        `offer=${decision.offer} (${decision.reason})`);
+      if (decision.offer && release) {
+        this.updateOffer = release;
+        if (manual) {
+          this.status = `out-of-pitch v${release.version} is available — tap Update in the banner above.`;
+        }
+        this.render();
+      } else if (manual) {
+        this.status = release && decision.reason.includes("dismissed")
+          ? `out-of-pitch v${release.version} is available (offer dismissed earlier) — ` +
+            `download it from ${release.pageUrl}.`
+          : `You're on the latest version (v${APP_VERSION}).`;
+        this.render();
+      }
+    } catch (err) {
+      this.addLog("app", `update check failed: ${err instanceof Error ? err.message : String(err)}`);
+      if (manual) {
+        this.status = `Update check failed (${err instanceof Error ? err.message : String(err)}). ` +
+          `You're on v${APP_VERSION}; try again when online.`;
+        this.render();
+      }
+    } finally {
+      this.updateChecking = false;
+      if (manual) this.render();
+    }
+  }
+
+  /**
+   * Roadmap #6: discover the companion on start (and from Settings >
+   * Find companion) — configured URL plus loopback ports 8787-8790, in
+   * parallel, non-blocking. Found elsewhere -> companionUrl updates and
+   * persists. Reachable + no explicit compute mode choice -> switch to
+   * companion and say so. Explicit local is kept. Always logged.
+   */
+  private async detectCompanion(manual = false): Promise<void> {
+    if (this.companionSearching) return;
+    this.companionSearching = true;
+    if (manual) { this.companionProbe = null; this.render(); }
+    try {
+      const discovery = await discoverCompanion(this.settings.companionUrl);
+      const decision = decideDiscovery(
+        this.settings.companionUrl, this.settings.computeMode,
+        this.settings.computeModeExplicit, discovery);
+      this.companionProbe = discovery.found
+        ? { reachable: true, version: discovery.found.version, url: discovery.found.url }
+        : { reachable: false };
+      this.addLog("companion",
+        `discovery probed=${discovery.probed.join(",")} ` +
+        `found=${discovery.found ? `${discovery.found.url} v${discovery.found.version ?? "?"}` : "none"} ` +
+        `url=${decision.companionUrl}${decision.urlChanged ? " (updated)" : ""} ` +
+        `mode=${decision.mode} (${decision.reason})`);
+      if (decision.urlChanged || decision.switched) {
+        this.settings.companionUrl = decision.companionUrl;
+        this.settings.computeMode = decision.mode;
+        saveSettings(this.settings);
+      }
+      if (discovery.found && (decision.switched || decision.urlChanged || manual)) {
+        this.status = decision.mode === "companion"
+          ? `Companion found at ${discovery.found.url} (v${discovery.found.version ?? "?"}) — separation will run there. ` +
+            `Change it in Settings > Where separation runs.`
+          : `Companion found at ${discovery.found.url} (v${discovery.found.version ?? "?"}) — ` +
+            `keeping your explicit This-device choice. Switch in Settings > Where separation runs.`;
+        this.render();
+      } else if (manual) {
+        this.status = `Companion not found on localhost:8787-8790 — ${this.words.companionStartHint}.`;
+        this.render();
+      } else if (this.view === "settings") {
+        this.render();
+      }
+    } finally {
+      this.companionSearching = false;
     }
   }
 
@@ -395,7 +470,7 @@ export class App {
       return false;
     }
     if (model.files.length === 0) {
-      this.status = `${model.name} (${modelSizeLabel(model)}${model.sizeNote ? ` — ${model.sizeNote}` : ""}): ` +
+      this.status = `${model.name} (${modelSizeLabel(model)}): ` +
         `engine not wired up yet, so there is nothing to download/run here today. Your song stays selected — pick Spleeter or MDX-Net to separate now.`;
       this.render();
       return false;
@@ -408,7 +483,7 @@ export class App {
     }
     if (this.settings.downloadPolicy === "ask") {
       const ok = await confirmDialog(`Download ${model.name}?`,
-        `Size: ${size}\nLicense: ${model.license}\nFiles: ${model.files.map((f) => f.name).join(", ")}`);
+        `Size: ${size}\nLicense: ${model.license}`);
       if (!ok) {
         this.status = `Download of ${model.name} cancelled — nothing was downloaded.`;
         this.render();
@@ -474,6 +549,31 @@ export class App {
     const status = el("div", "status", this.status);
     status.setAttribute("role", "status");
     this.root.append(header, nav, status);
+    if (this.updateOffer) {
+      const offer = this.updateOffer;
+      const banner = el("div", "update-offer");
+      banner.setAttribute("role", "status");
+      banner.append(el("span", "",
+        `out-of-pitch v${offer.version} is available (you're on v${APP_VERSION}).`));
+      const update = el("button", "primary", "Update");
+      update.onclick = () => {
+        // APK: system download + install prompt (in-place, stable
+        // signing; no install permission needed). PWA: release page —
+        // the web version itself updates via the reload banner.
+        const url = this.nativeApp ? (offer.apkUrl ?? offer.pageUrl) : offer.pageUrl;
+        window.open(url, "_blank", "noopener");
+        this.addLog("app", `update offer accepted v${offer.version} -> ${url}`);
+      };
+      const later = el("button", "", "Later");
+      later.onclick = () => {
+        saveDismissedUpdateVersion(offer.version);
+        this.updateOffer = null;
+        this.addLog("app", `update offer dismissed v${offer.version}`);
+        this.render();
+      };
+      banner.append(update, later);
+      this.root.append(banner);
+    }
     if (this.source || this.stems.length) this.root.append(this.playerBar());
     this.root.append(main);
   }
@@ -612,7 +712,10 @@ export class App {
     modelLabel.append(modelPicker);
     section.append(modelLabel);
     const chosen = active;
-    if (chosen?.sizeNote) section.append(el("p", "meta", `Size: ${modelSizeLabel(chosen)} — ${chosen.sizeNote}`));
+    if (chosen) section.append(el("p", "meta",
+      this.readyIds.has(chosen.id)
+        ? `Downloaded · ${modelSizeLabel(chosen)}`
+        : `Size: ${modelSizeLabel(chosen)}`));
     if (chosen && isCompanionModel(chosen)) {
       section.append(el("p", "meta",
         `${chosen.name} is a companion quality model: separation runs on your companion ` +
@@ -1558,9 +1661,10 @@ export class App {
       `${model.sampleRate ? ` · ${(model.sampleRate / 1000).toFixed(1)} kHz` : ""}` +
       `${model.stems?.length ? ` · stems: ${model.stems.join("/")}` : ""}` +
       `${ready ? " · ● downloaded" : ""}${active ? " · ACTIVE" : ""}`));
-    if (model.description) card.append(el("p", "", model.description));
-    if (model.sizeNote) card.append(el("p", "meta", `Size: ${modelSizeLabel(model)} — ${model.sizeNote}`));
-    if (model.notes) card.append(el("p", "meta", model.notes));
+    if (model.description) card.append(el("p", "",
+      this.words.native ? model.description.replace(/\bin this browser\b/g, "in this app") : model.description));
+    const note = cleanModelNote(model.notes);
+    if (note) card.append(el("p", "meta", note));
     const row = el("div", "row");
     if (model.files.length && !ready && isRunnable(model.engine)) {
       const download = el("button", "", `Download (${modelSizeLabel(model)})`);
@@ -1851,9 +1955,9 @@ export class App {
         // Numeric perf-mode config: defaults from perf.json, overrides here.
         const modeName = this.settings.heaviness;
         box.append(el("p", "meta",
-          `Performance mode "${modeName}" values (defaults from perf.json; edits override and persist). ` +
+          `Performance mode "${modeName}" values (built-in defaults; edits override and persist). ` +
           "overlapFraction: segmented crossfade overlap · stepFraction: SCNet segment step (smaller = slower, better) · " +
-          `"dutyCycleMs: yield between segments · threads: requested WASM threads (${this.words.threadsCap})."`));
+          `dutyCycleMs: yield between segments · threads: requested WASM threads (${this.words.threadsCap}).`));
         const fieldLabels: Record<keyof PerfModeConfig, string> = {
           overlapFraction: "overlapFraction (0–1)", stepFraction: "stepFraction (0.05–1)",
           dutyCycleMs: "dutyCycleMs (0–1000)", threads: "threads (1–16)",
@@ -1880,7 +1984,7 @@ export class App {
           fieldLabel.append(input);
           box.append(fieldLabel);
         }
-        const resetPerf = el("button", "", "Reset performance overrides to perf.json");
+        const resetPerf = el("button", "", "Reset performance overrides to defaults");
         resetPerf.onclick = async () => {
           this.settings.perfOverrides = undefined;
           saveSettings(this.settings);
@@ -1913,11 +2017,15 @@ export class App {
           } });
         const modeLabel = el("div", "field", "Where separation runs"); modeLabel.append(mode); box.append(modeLabel);
         box.append(el("p", "meta", this.companionProbe === null
-          ? `Companion: checking ${this.settings.companionUrl}…`
+          ? "Companion: searching localhost:8787-8790…"
           : this.companionProbe.reachable
-            ? `Companion: connected (v${this.companionProbe.version ?? "?"}) at ${this.settings.companionUrl}` +
+            ? `Companion: connected (v${this.companionProbe.version ?? "?"}) at ${this.companionProbe.url ?? this.settings.companionUrl}` +
               `${this.settings.computeModeExplicit ? "" : " — auto-detected; pick a mode above to make it explicit"}`
-            : `Companion: not reachable at ${this.settings.companionUrl} — ${this.words.companionStartHint}.`));
+            : `Companion: not found on localhost:8787-8790 — ${this.words.companionStartHint}.`));
+        const findCompanion = el("button", "", this.companionSearching ? "Searching…" : "Find companion");
+        findCompanion.disabled = this.companionSearching;
+        findCompanion.onclick = () => void this.detectCompanion(true);
+        box.append(findCompanion);
         box.append(this.resourceMonitor());
       }},
       { title: "Downloads & companion", keywords: "download policy companion youtube url models", build: (box) => {
@@ -1932,6 +2040,16 @@ export class App {
         const companion = el("input"); companion.type = "url"; companion.value = this.settings.companionUrl;
         companion.onchange = () => { this.settings.companionUrl = companion.value.trim(); saveSettings(this.settings); };
         const cl = el("label", "field", "Companion URL (YouTube source)"); cl.append(companion); box.append(cl);
+        box.append(el("p", "meta",
+          `App version v${APP_VERSION}. ` + (this.nativeApp
+            ? "Updates are offered on start when a newer release exists; Update downloads the APK and Android installs it in place."
+            : "The web version updates itself — a reload banner appears when a new version is ready. " +
+              "Check here to see the latest release (and its APK).")));
+        const checkUpdate = el("button", "",
+          this.updateChecking ? "Checking…" : "Check for updates");
+        checkUpdate.disabled = this.updateChecking;
+        checkUpdate.onclick = () => void this.checkForUpdate(true);
+        box.append(checkUpdate);
       }},
       { title: "Export", keywords: "export format wav mp3 m4a opus preset settings import", build: (box) => {
         const picker = createPicker({ ariaLabel: "Export format", value: this.settings.exportFormat, placeholder: "Export format",
