@@ -2,7 +2,10 @@ name: Android APK (Capacitor)
 on:
   workflow_dispatch:
   push:
-    paths: ["android/**", "capacitor.config.ts", "src/**", ".github/workflows/android.yml"]
+    # package.json: every version bump must produce a release (Jon 2026-12-24).
+    paths: ["android/**", "capacitor.config.ts", "src/**", "public/**", "package.json", ".github/workflows/android.yml"]
+permissions:
+  contents: write # publish the APK to GitHub Releases
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -38,3 +41,25 @@ jobs:
         with:
           name: out-of-pitch-debug-apk
           path: src/android/app/build/outputs/apk/debug/*.apk
+      # Auto-release every version: tag v<package.json version> with the APK
+      # as a versioned asset (direct download, eDroid-visible). Re-runs of the
+      # same version replace the asset instead of failing/duplicating.
+      - name: Publish APK to GitHub Releases
+        env:
+          GH_TOKEN: "${{ github.token }}"
+          GH_REPO: "${{ github.repository }}"
+        run: |
+          version=$(node -p "require('./src/package.json').version")
+          apk=$(ls src/android/app/build/outputs/apk/debug/*.apk | head -1)
+          asset="out-of-pitch-v${version}.apk"
+          cp "$apk" "$asset"
+          notes="Android debug APK (Capacitor + native ORT scaffold), built by CI from ${GITHUB_SHA}. PWA: https://jon44ai-svg.github.io/out-of-pitch/"
+          {
+            if gh release view "v${version}" >/dev/null 2>&1; then
+              gh release upload "v${version}" "$asset" --clobber
+            else
+              gh release create "v${version}" "$asset" --title "out-of-pitch v${version}" --notes "$notes" --target "$GITHUB_SHA"
+            fi
+          } > /tmp/release.log 2>&1 || { echo "::error::release: $(tail -c 1500 /tmp/release.log | tr '\n' ' ')"; exit 1; }
+          cat /tmp/release.log
+          echo "Released v${version}: ${asset} ($(stat -c%s "$asset") bytes)"

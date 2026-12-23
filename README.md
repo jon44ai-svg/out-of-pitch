@@ -6,6 +6,10 @@ YouTube source, which goes through a small local companion (see below).
 
 **Live:** https://jon44ai-svg.github.io/out-of-pitch/ (GitHub Pages, deployed by Actions on every push to `main`)
 
+**Android APK:** every version is auto-released to
+[GitHub Releases](https://github.com/jon44ai-svg/out-of-pitch/releases) as
+`out-of-pitch-v<version>.apk` by the Android CI workflow.
+
 ## What it does (v0.4.2)
 
 - **Studio** — pick a song from **Saved songs** (every upload / YouTube fetch
