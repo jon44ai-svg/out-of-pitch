@@ -3,7 +3,7 @@
 const CACHE = "out-of-pitch-v2";
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE).then((cache) => cache.addAll(["./", "./index.html", "./manifest.webmanifest", "./icon.svg", "./models.csv"])),
+    caches.open(CACHE).then((cache) => cache.addAll(["./", "./index.html", "./manifest.webmanifest", "./icon.svg", "./icon-192.png", "./icon-512.png", "./models.csv"])),
   );
   self.skipWaiting();
 });

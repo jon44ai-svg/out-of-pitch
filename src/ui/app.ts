@@ -55,12 +55,22 @@ export class App {
   private playing: AudioBufferSourceNode[] = [];
   private status = "";
   private abort: AbortController | null = null;
+  private installPrompt: { prompt(): Promise<void> } | null = null;
 
   constructor(root: HTMLElement) {
     this.root = root;
   }
 
   async init(): Promise<void> {
+    // Capture Chrome's install prompt so we can offer a real Install button.
+    // Firefox Android does not fire this and only offers a home-screen
+    // shortcut for PWAs (browser limitation, bug #2) — the button simply
+    // won't appear there.
+    window.addEventListener("beforeinstallprompt", (event) => {
+      event.preventDefault();
+      this.installPrompt = event as unknown as { prompt(): Promise<void> };
+      this.render();
+    });
     await this.loadCatalog();
     this.songs = this.audioLibrary.list();
     // Restore the previously selected song so reloads / model switches
@@ -182,6 +192,15 @@ export class App {
     this.root.replaceChildren();
     const header = el("header", "app-header");
     header.append(el("h1", "", "out-of-pitch"), el("p", "tagline", "models · stems · pitch — local in your browser"));
+    if (this.installPrompt) {
+      const install = el("button", "primary", "Install app");
+      install.onclick = async () => {
+        await this.installPrompt?.prompt();
+        this.installPrompt = null;
+        this.render();
+      };
+      header.append(install);
+    }
     const nav = el("nav", "tabs");
     (["studio", "library", "youtube", "settings"] as View[]).forEach((view) => {
       const button = el("button", view === this.view ? "tab active" : "tab", view === "youtube" ? "YouTube" : view[0].toUpperCase() + view.slice(1));

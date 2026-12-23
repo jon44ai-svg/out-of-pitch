@@ -1,1 +1,37 @@
-{"background_color":"#14101f","description":"Audio model manager, stem separation and per-stem pitch shifting","display":"standalone","icons":[{"purpose":"any","sizes":"any","src":"icon.svg","type":"image/svg+xml"}],"name":"out-of-pitch","scope":".","short_name":"out-of-pitch","start_url":".","theme_color":"#14101f"}
+{
+  "background_color": "#14101f",
+  "description": "Audio model manager, stem separation and per-stem pitch shifting",
+  "display": "standalone",
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "name": "out-of-pitch",
+  "scope": ".",
+  "short_name": "out-of-pitch",
+  "start_url": ".",
+  "theme_color": "#14101f",
+  "id": "."
+}
