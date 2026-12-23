@@ -30,7 +30,10 @@ jobs:
           cat /tmp/capsync.log
       - name: Assemble debug APK
         working-directory: src/android
-        run: ./gradlew assembleDebug
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug > /tmp/gradle.log 2>&1 || { echo "::error::gradle: $(tail -c 1500 /tmp/gradle.log | tr '\n' ' ')"; exit 1; }
+          tail -20 /tmp/gradle.log
       - uses: actions/upload-artifact@v4
         with:
           name: out-of-pitch-debug-apk
