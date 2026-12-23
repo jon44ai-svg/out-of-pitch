@@ -1240,7 +1240,11 @@ export class App {
           this.renderStatus();
         };
         const exp = el("button", "", "Export logs");
-        exp.onclick = () => downloadBlob(new Blob([collect()], { type: "text/plain" }), "out-of-pitch-logs.txt");
+        exp.onclick = () => {
+          downloadBlob(new Blob([collect()], { type: "text/plain" }), "out-of-pitch-logs.txt");
+          this.status = "Logs exported — check Downloads for out-of-pitch-logs.txt";
+          this.renderStatus();
+        };
         row.append(copy, exp); box.append(row);
       }},
     ];

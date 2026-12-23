@@ -13,6 +13,12 @@ Updated on change. Newest first.
   python-onnxruntime + python-numpy). PWA falls back to browser separation
   if the companion cannot separate.
 
+## 2026-12-23 22:27 — step7 verified
+- TUR prebuilt wheels installed; Separator import OK; librosa 1.1.0;
+  numba present but llvmlite 0.49 < required 0.50 (optional, librosa works)
+- audio-separator runs in companion; model dir must be under HOME cache
+  (--model_file_dir), default /tmp fails in Termux
+
 ## 2026-12-23 evening — native companion separation (torch on Android)
 - Python: Termux system Python **3.14.11** (`/data/data/com.termux/files/usr/bin/python3`)
 - uv: installed; rule learned — `uv tool install` isolated envs resolve from

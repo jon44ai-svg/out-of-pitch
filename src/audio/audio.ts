@@ -55,6 +55,9 @@ export function downloadBlob(blob: Blob, fileName: string): void {
   const a = document.createElement("a");
   a.href = url;
   a.download = fileName;
+  // Android Chrome/Firefox ignore click() on a detached anchor.
+  document.body.append(a);
   a.click();
+  a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
