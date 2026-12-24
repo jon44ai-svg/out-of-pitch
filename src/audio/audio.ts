@@ -22,11 +22,13 @@ export async function decodeAudioFile(file: File | Blob, title: string, origin: 
   return { title, pcm, sampleRate: targetRate, durationSec: buffer.duration, origin };
 }
 
-/** Encode interleaved stereo PCM as 16-bit WAV. */
+/** Encode interleaved stereo PCM as 16-bit WAV. Chunked Blob parts:
+ *  peak extra memory ~2 MB instead of one full-song ArrayBuffer copy
+ *  (~42 MB for 4 min) on top of the PCM itself. */
 export function encodeWav(pcm: Float32Array, sampleRate: number): Blob {
   const dataBytes = pcm.length * 2;
-  const buffer = new ArrayBuffer(44 + dataBytes);
-  const view = new DataView(buffer);
+  const header = new ArrayBuffer(44);
+  const view = new DataView(header);
   const writeAscii = (offset: number, text: string) => {
     for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
   };
@@ -43,11 +45,18 @@ export function encodeWav(pcm: Float32Array, sampleRate: number): Blob {
   view.setUint16(34, 16, true);
   writeAscii(36, "data");
   view.setUint32(40, dataBytes, true);
-  for (let i = 0; i < pcm.length; i++) {
-    const v = Math.max(-1, Math.min(1, pcm[i]));
-    view.setInt16(44 + i * 2, Math.round(v * 32767), true);
+  const parts: BlobPart[] = [header];
+  const CHUNK = 1 << 20; // samples per part (~2 MB)
+  for (let start = 0; start < pcm.length; start += CHUNK) {
+    const n = Math.min(CHUNK, pcm.length - start);
+    const chunk = new Int16Array(n);
+    for (let i = 0; i < n; i++) {
+      const v = Math.max(-1, Math.min(1, pcm[start + i]));
+      chunk[i] = Math.round(v * 32767);
+    }
+    parts.push(chunk.buffer);
   }
-  return new Blob([buffer], { type: "audio/wav" });
+  return new Blob(parts, { type: "audio/wav" });
 }
 
 export function downloadBlob(blob: Blob, fileName: string): void {

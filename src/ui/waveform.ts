@@ -42,11 +42,49 @@ function div(className: string): HTMLDivElement {
   return node;
 }
 
-function drawPeaks(canvas: HTMLCanvasElement, peaks: Float32Array | null, dimmed: boolean): void {
+/** DPR cap: full 2.75x on the realme = ~7.5x pixels for a decorative
+ *  waveform. Player waveform 2, stem rows 1.5 (perf audit v0.7.28). */
+export function cappedDpr(mode: "select" | "tap", dpr: number): number {
+  return Math.min(dpr || 1, mode === "select" ? 2 : 1.5);
+}
+
+/** Bars actually drawn: never more than one per CSS pixel column. */
+export function peaksBarCount(buckets: number, widthPx: number): number {
+  return Math.max(0, Math.min(buckets, Math.ceil(widthPx)));
+}
+
+interface WaveformRefs {
+  canvas: HTMLCanvasElement;
+  played: HTMLElement;
+  regionBox: HTMLElement;
+  playhead: HTMLElement;
+  observer: ResizeObserver | null;
+  width: number;
+  redraw: () => void;
+  regionKey: string;
+}
+// Cached child refs: per-tick updates must not querySelector or read
+// layout (clientWidth) — both were per-rAF costs x5 waveforms.
+const refs = new WeakMap<HTMLElement, WaveformRefs>();
+
+/** Disconnect the ResizeObserver (was leaked per waveform per render). */
+export function disposeWaveform(root: HTMLElement): void {
+  refs.get(root)?.observer?.disconnect();
+  refs.delete(root);
+}
+export function disposeWaveformsIn(container: ParentNode): void {
+  container.querySelectorAll<HTMLElement>("[data-waveform]").forEach(disposeWaveform);
+}
+/** Redraw peaks (e.g. accent color changed) without a full render. */
+export function redrawWaveform(root: HTMLElement): void {
+  refs.get(root)?.redraw();
+}
+
+function drawPeaks(canvas: HTMLCanvasElement, peaks: Float32Array | null, dimmed: boolean, mode: "select" | "tap"): void {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
   if (!width || !height) return;
-  const dpr = typeof devicePixelRatio !== "undefined" ? devicePixelRatio : 1;
+  const dpr = cappedDpr(mode, typeof devicePixelRatio !== "undefined" ? devicePixelRatio : 1);
   canvas.width = Math.round(width * dpr);
   canvas.height = Math.round(height * dpr);
   const ctx = canvas.getContext?.("2d");
@@ -63,11 +101,21 @@ function drawPeaks(canvas: HTMLCanvasElement, peaks: Float32Array | null, dimmed
     return;
   }
   const buckets = peaks.length / 2;
-  const barWidth = Math.max(1, width / buckets);
-  for (let bucket = 0; bucket < buckets; bucket++) {
-    const x = (bucket / buckets) * width;
-    const min = peaks[bucket * 2];
-    const max = peaks[bucket * 2 + 1];
+  // Aggregate buckets to pixel columns: 2000 buckets on a ~380 px phone
+  // drew 5 overlapping rects per column; now <=1 rect per column with
+  // the true min/max of its bucket range.
+  const bars = peaksBarCount(buckets, width);
+  const barWidth = Math.max(1, width / bars);
+  for (let bar = 0; bar < bars; bar++) {
+    const from = Math.floor((bar / bars) * buckets);
+    const to = Math.max(from + 1, Math.floor(((bar + 1) / bars) * buckets));
+    let min = Infinity;
+    let max = -Infinity;
+    for (let bucket = from; bucket < to; bucket++) {
+      if (peaks[bucket * 2] < min) min = peaks[bucket * 2];
+      if (peaks[bucket * 2 + 1] > max) max = peaks[bucket * 2 + 1];
+    }
+    const x = (bar / bars) * width;
     const top = mid - Math.max(0, max) * (mid - 1);
     const bottom = mid - Math.min(0, min) * (mid - 1);
     ctx.fillRect(x, top, barWidth, Math.max(1, bottom - top));
@@ -90,11 +138,22 @@ export function createWaveform(opts: WaveformOptions): HTMLElement {
   playhead.dataset.waveformPlayhead = "";
   root.append(canvas, played, regionBox, playhead);
 
-  const draw = () => drawPeaks(canvas, opts.peaks, !!opts.dimmed);
+  const entry: WaveformRefs = {
+    canvas, played, regionBox, playhead, observer: null, width: 0,
+    redraw: () => draw(), regionKey: "",
+  };
+  const draw = () => {
+    entry.width = root.clientWidth;
+    drawPeaks(canvas, opts.peaks, !!opts.dimmed, opts.mode);
+  };
+  entry.redraw = draw;
+  refs.set(root, entry);
   // Draw after layout (clientWidth is 0 until attached) + on resize.
+  // Observer is disconnected by disposeWaveform on re-render.
   if (typeof requestAnimationFrame !== "undefined") requestAnimationFrame(draw);
   if (typeof ResizeObserver !== "undefined") {
-    new ResizeObserver(draw).observe(root);
+    entry.observer = new ResizeObserver(draw);
+    entry.observer.observe(root);
   }
 
   const secAt = (clientX: number): number => {
@@ -175,23 +234,29 @@ function currentRegion(root: HTMLElement): LoopRegion | null {
     ? { startSec: start, endSec: end } : null;
 }
 
-/** Move playhead + played tint. Cheap: transform/width writes only. */
+/** Move playhead + played tint. Transform-only writes on cached refs:
+ *  no querySelector, no layout read (width cached at draw/resize). */
 export function updateWaveformPosition(
   root: HTMLElement, positionSec: number, durationSec: number,
 ): void {
+  const entry = refs.get(root);
+  if (!entry) return;
   const fraction = durationSec > 0 ? clamp01(positionSec / durationSec) : 0;
-  const playhead = root.querySelector<HTMLElement>("[data-waveform-playhead]");
-  const played = root.querySelector<HTMLElement>("[data-waveform-played]");
-  if (playhead) playhead.style.transform = `translateX(${fraction * root.clientWidth}px)`;
-  if (played) played.style.width = `${fraction * 100}%`;
+  if (!entry.width) entry.width = root.clientWidth;
+  entry.playhead.style.transform = `translateX(${fraction * entry.width}px)`;
+  entry.played.style.transform = `scaleX(${fraction})`;
 }
 
 /** Show/hide the loop-region overlay. */
 export function updateWaveformRegion(
   root: HTMLElement, region: LoopRegion | null, durationSec: number,
 ): void {
-  const box = root.querySelector<HTMLElement>("[data-waveform-region]");
-  if (!box) return;
+  const entry = refs.get(root);
+  if (!entry) return;
+  const box = entry.regionBox;
+  const key = region && durationSec > 0 ? `${region.startSec}:${region.endSec}:${durationSec}` : "";
+  if (key === entry.regionKey) return; // unchanged: no style writes per tick
+  entry.regionKey = key;
   if (!region || durationSec <= 0) {
     box.hidden = true;
     delete root.dataset.regionStart;

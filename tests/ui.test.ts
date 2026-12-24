@@ -66,6 +66,7 @@ describe("PWA shell (jsdom)", () => {
     const search = root.querySelector('input[type="search"]') as HTMLInputElement;
     search.value = "roformer";
     search.dispatchEvent(new Event("input"));
+    await new Promise((r) => setTimeout(r, 150)); // search debounce (v0.7.28)
     expect(root.textContent).toContain("RoFormer");
     expect(root.textContent).not.toContain("Spleeter 2-stem (fp16)");
 

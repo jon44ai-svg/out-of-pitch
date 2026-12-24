@@ -144,9 +144,16 @@ export class PlayerEngine {
     this.deps = deps;
   }
 
+  /** Drop cached AudioBuffers (each is a full PCM copy). Called on
+   *  song/project switch; mode toggles keep the cache for instant A/B. */
+  releaseBuffers(): void {
+    this.bufferCache = new WeakMap();
+  }
+
   /** New song loaded: stop, rewind, back to original preview. */
   load(title: string, durationSec: number): void {
     this.stopSources();
+    this.releaseBuffers();
     this.state = "stopped";
     this.mode = "original";
     this.title = title;

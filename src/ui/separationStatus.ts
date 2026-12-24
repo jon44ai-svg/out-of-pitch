@@ -151,8 +151,18 @@ export function startProgressHeartbeat(
   render: (status: string) => void,
   intervalMs = 1000,
 ): () => void {
-  const tick = () => render(formatSeparationProgress(getProgress()));
+  // Hidden tab/app: skip the DOM write (nobody sees it); render once
+  // immediately on return so elapsed/ETA are fresh.
+  const tick = () => {
+    if (typeof document !== "undefined" && document.hidden) return;
+    render(formatSeparationProgress(getProgress()));
+  };
   tick();
   const timer = setInterval(tick, intervalMs);
-  return () => clearInterval(timer);
+  const onVisible = () => { if (!document.hidden) tick(); };
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisible);
+  return () => {
+    clearInterval(timer);
+    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisible);
+  };
 }

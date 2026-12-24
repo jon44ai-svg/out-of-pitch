@@ -202,11 +202,20 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 /* v0.5: 5 tabs, visual DJ, suggestions, settings groups */
 .tabs { grid-template-columns: repeat(5, 1fr); gap: 6px; }
 .tab { font-size: 0.84rem; padding: 8px 1px; min-width: 0; }
+/* Static visualizer: the old infinite viz-pulse filter animation forced
+   a repaint/composite every frame even idle/paused (60 wakeups/s). */
 .visualizer { width: 100%; height: 140px; border-radius: 12px; background: var(--surface-2);
-  border: 1px solid var(--border); animation: viz-pulse 2.4s ease-in-out infinite; }
-@keyframes viz-pulse { 0%,100% { filter: brightness(1); } 50% { filter: brightness(1.18); } }
+  border: 1px solid var(--border); }
 .no-anim *, .no-anim *::before, .no-anim *::after { animation: none !important; transition: none !important; }
-.card { animation: card-in 0.28s ease both; }
+/* Card entrance only on view change (main.view-enter), not every render. */
+.view-enter .card { animation: card-in 0.28s ease both; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+/* Offscreen cards/rows skip layout+paint until scrolled near. */
+.model-card, .stem-row, .settings-group {
+  content-visibility: auto; contain-intrinsic-size: auto 120px;
+}
 @keyframes card-in { from { opacity: 0; transform: translateY(8px) rotateX(2deg); } to { opacity: 1; transform: none; } }
 .stem-row.detached { opacity: 0.45; }
 .suggestions { display: grid; gap: 4px; margin: 6px 0; }
@@ -243,7 +252,8 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 .waveform.dimmed { opacity: 0.45; }
 .waveform-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .waveform-played {
-  position: absolute; left: 0; top: 0; bottom: 0; width: 0;
+  position: absolute; left: 0; top: 0; bottom: 0; width: 100%;
+  transform: scaleX(0); transform-origin: left center; will-change: transform;
   background: var(--accent); opacity: 0.16; pointer-events: none;
 }
 .waveform-region {

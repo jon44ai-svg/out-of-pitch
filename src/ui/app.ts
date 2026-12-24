@@ -49,7 +49,10 @@ import {
   type AudioContextLike, type LoopRegion, type MediaSessionLike, type PlayerTrack, type PreviewMode,
 } from "./player";
 import { computePeaks, loadCachedPeaks, saveCachedPeaks } from "../audio/peaks";
-import { createWaveform, updateWaveformPosition, updateWaveformRegion } from "./waveform";
+import {
+  createWaveform, disposeWaveformsIn, redrawWaveform,
+  updateWaveformPosition, updateWaveformRegion,
+} from "./waveform";
 import { isNativeApp, platformWords } from "./platform";
 import { ProjectStore, type ProjectMeta } from "../storage/projects";
 import {
@@ -100,6 +103,16 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text 
   return node;
 }
 
+/** Trailing debounce for search inputs (list rebuild per keystroke was
+ *  synchronous DOM churn, worst on the 25-card model list). */
+export function debounce(fn: () => void, ms = 100): () => void {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(() => { timer = null; fn(); }, ms);
+  };
+}
+
 const ANALYSIS_CACHE_KEY = "out-of-pitch:analysis";
 function loadCachedAnalysis(songId: string): SongAnalysis | null {
   try {
@@ -125,6 +138,16 @@ export class App {
   private peaksCache = new WeakMap<Float32Array, Float32Array>();
   private peaksPending = new WeakSet<Float32Array>();
   private waveformRaf: number | null = null;
+  private waveformRafAt = 0;
+  /** Waveform roots of the current render (cached; no per-tick query). */
+  private waveformNodes: HTMLElement[] = [];
+  /** Player-bar child refs of the current render, by data-player. */
+  private playerRefs = new Map<string, HTMLElement>();
+  private lastRenderedView: View | null = null;
+  private renderQueued = false;
+  /** LRU of stems holding a non-identity pitch/tempo render (cap 2:
+   *  each is a full-song Float32 copy, ~85 MB for 4 min). */
+  private renderedLru: StemState[] = [];
   private loopDraft: { a?: number; b?: number } = {};
   private store = new ModelStore();
   private settings: Settings = loadSettings();
@@ -172,7 +195,7 @@ export class App {
     createContext: () => new AudioContext({ sampleRate: 44100 }) as unknown as AudioContextLike,
     getTracks: (mode) => this.playerTracks(mode),
     onChange: () => { this.syncMediaSession(); this.syncPlayerUi(); },
-    onTick: () => this.syncPlayerUi(),
+    onTick: () => this.syncPlayerUi(true),
     onTrackWindowEnd: (id) => this.onPreviewWindowEnd(id),
     onLoopRegionCleared: () => {
       this.loopDraft = {};
@@ -576,7 +599,7 @@ export class App {
         }
         this.peaksCache.set(pcm, peaks);
         this.peaksPending.delete(pcm);
-        this.render();
+        this.scheduleRender(); // batch: 5 stems finishing = 1 render
       })();
     }
     return null;
@@ -601,6 +624,10 @@ export class App {
       event.preventDefault();
       this.installPrompt = event as unknown as { prompt(): Promise<void> };
       this.render();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) { this.syncPlayerUi(); }
+      else this.ensureWaveformRaf(); // stops rAF while hidden
     });
     this.perfConfig = await loadPerfConfig(this.settings.perfOverrides);
     await this.loadCatalog();
@@ -873,9 +900,17 @@ export class App {
     if (node) node.textContent = this.status;
   }
 
+  /** Coalesce bursts of render requests into one (peaks-ready etc). */
+  private scheduleRender(): void {
+    if (this.renderQueued) return;
+    this.renderQueued = true;
+    queueMicrotask(() => { this.renderQueued = false; this.render(); });
+  }
+
   private render(): void {
     document.documentElement.style.setProperty("--accent", this.settings.accent);
     document.documentElement.classList.toggle("no-anim", !this.settings.animations);
+    disposeWaveformsIn(this.root); // ResizeObservers of outgoing waveforms
     this.root.replaceChildren();
     const header = el("header", "app-header");
     header.append(el("h1", "", "out-of-pitch"), el("p", "tagline", `${this.words.tagline} · v${APP_VERSION}`));
@@ -896,6 +931,9 @@ export class App {
       nav.append(button);
     });
     const main = el("main");
+    // Entrance animation only when the view actually changed.
+    if (this.view !== this.lastRenderedView) main.classList.add("view-enter");
+    this.lastRenderedView = this.view;
     if (this.view === "studio") main.append(this.studioView());
     if (this.view === "songs") main.append(this.songsView());
     if (this.view === "library") main.append(this.libraryView());
@@ -931,6 +969,13 @@ export class App {
     }
     if (this.source || this.stems.length) this.root.append(this.playerBar());
     this.root.append(main);
+    // Cache refs once per render; tick/rAF paths never query the DOM.
+    this.waveformNodes = [...this.root.querySelectorAll<HTMLElement>("[data-waveform]")];
+    this.playerRefs.clear();
+    this.root.querySelectorAll<HTMLElement>("[data-player]").forEach((node) => {
+      if (node.dataset.player) this.playerRefs.set(node.dataset.player, node);
+    });
+    this.syncWaveforms();
   }
 
   // ---------- Studio ----------
@@ -1621,6 +1666,16 @@ export class App {
     return wrap;
   }
 
+  /** Waveform dimming follows audibility (mute/solo/detach) in place. */
+  private syncStemDimming(): void {
+    const anySolo = this.stems.some((x) => x.solo);
+    for (const row of this.root.querySelectorAll<HTMLElement>(".stem-row[data-stem-name]")) {
+      const state = this.stems.find((x) => x.stem.name === row.dataset.stemName);
+      row.querySelector("[data-waveform]")?.classList.toggle(
+        "dimmed", state ? !isAudible(state, anySolo) : false);
+    }
+  }
+
   private stemMixer(): HTMLElement {
     const wrap = el("div", "mixer");
     wrap.append(el("h3", "", "Stems — visual DJ mixer"));
@@ -1628,6 +1683,7 @@ export class App {
     if (this.settings.showResourceMonitor) wrap.append(this.resourceMonitor());
     for (const state of this.stems) {
       const row = el("div", "stem-row");
+      row.dataset.stemName = state.stem.name;
       row.append(el("strong", "", stemLabel(state.stem.name)));
       const pitch = el("input");
       pitch.type = "range";
@@ -1653,15 +1709,34 @@ export class App {
         state.gain = Number(gain.value) / 100;
         this.player.updateMix(state.stem.name, { gain: state.gain });
       };
+      // Mute/solo/detach update in place (no full render: that rebuilt
+      // every waveform canvas + visualizer for a class toggle).
       const mute = el("button", "", state.muted ? "Unmute" : "Mute");
-      mute.onclick = () => { state.muted = !state.muted; this.render(); this.refreshPlayerIfStems(); };
+      mute.onclick = () => {
+        state.muted = !state.muted;
+        mute.textContent = state.muted ? "Unmute" : "Mute";
+        this.syncStemDimming();
+        this.refreshPlayerIfStems();
+      };
       const detach = el("button", "", state.detached ? "Attach" : "Detach");
       detach.title = "Detached stems are excluded from play and mix export";
-      detach.onclick = () => { state.detached = !state.detached; this.render(); this.refreshPlayerIfStems(); };
+      detach.onclick = () => {
+        state.detached = !state.detached;
+        detach.textContent = state.detached ? "Attach" : "Detach";
+        row.classList.toggle("detached", state.detached);
+        this.syncStemDimming();
+        this.refreshPlayerIfStems();
+      };
       const solo = el("button", state.solo ? "active" : "", "Solo");
       solo.setAttribute("aria-pressed", String(state.solo));
       solo.title = "Solo: only soloed stems play and export";
-      solo.onclick = () => { state.solo = !state.solo; this.render(); this.refreshPlayerIfStems(); };
+      solo.onclick = () => {
+        state.solo = !state.solo;
+        solo.classList.toggle("active", state.solo);
+        solo.setAttribute("aria-pressed", String(state.solo));
+        this.syncStemDimming();
+        this.refreshPlayerIfStems();
+      };
       const reset = el("button", "", "Reset");
       reset.title = "Reset pitch, gain, pan and EQ for this stem";
       reset.onclick = () => {
@@ -1988,6 +2063,18 @@ export class App {
       if (this.tempo !== 1) pcm = timeStretchStereo(pcm, this.tempo);
       state.rendered = pcm;
       state.renderedKey = key;
+      // Memory cap: identity render shares the stem PCM (no copy);
+      // non-identity renders are full-song copies — keep at most 2,
+      // evict least-recently-rendered (recomputed on demand).
+      this.renderedLru = this.renderedLru.filter((x) => x !== state);
+      if (pcm !== state.stem.pcm) {
+        this.renderedLru.push(state);
+        while (this.renderedLru.length > 2) {
+          const evicted = this.renderedLru.shift()!;
+          evicted.rendered = null;
+          evicted.renderedKey = undefined;
+        }
+      }
     }
     return state.rendered;
   }
@@ -2126,12 +2213,17 @@ export class App {
     return bar;
   }
 
-  /** Update only the player DOM (tick + state changes; no full render). */
-  private syncPlayerUi(): void {
-    const bar = this.root.querySelector(".player-bar");
-    if (!bar) return;
-    const q = (action: string) =>
-      bar.querySelector(`[data-player="${action}"]`) as HTMLElement | null;
+  /** Update only the player DOM (tick + state changes; no full render,
+   *  cached refs only). Tick path (4 Hz) skips waveforms while the rAF
+   *  playhead runs, and skips DOM entirely while hidden (Media Session
+   *  position still syncs via onChange/tick caller). */
+  private syncPlayerUi(fromTick = false): void {
+    if (!this.playerRefs.size) return;
+    if (fromTick && typeof document !== "undefined" && document.hidden) {
+      this.syncMediaSession();
+      return;
+    }
+    const q = (action: string) => this.playerRefs.get(action) ?? null;
     const toggle = q("toggle");
     if (toggle) toggle.textContent = this.player.state === "playing" ? "Pause" : "Play";
     const title = q("title");
@@ -2177,7 +2269,7 @@ export class App {
           ? `A ${this.loopDraft.a !== undefined ? formatTime(this.loopDraft.a) : "…"} · B ${this.loopDraft.b !== undefined ? formatTime(this.loopDraft.b) : "…"}`
           : "drag waveform to loop a section";
     }
-    this.syncWaveforms();
+    if (!fromTick || this.waveformRaf === null) this.syncWaveforms();
     this.ensureWaveformRaf();
   }
 
@@ -2185,20 +2277,26 @@ export class App {
   private syncWaveforms(): void {
     const position = this.player.positionSec();
     const region = this.player.loopRegionOn ? this.player.loopRegion : null;
-    for (const node of this.root.querySelectorAll<HTMLElement>("[data-waveform]")) {
+    for (const node of this.waveformNodes) {
+      if (!node.isConnected) continue;
       updateWaveformPosition(node, position, this.player.durationSec);
       updateWaveformRegion(node, region, this.player.durationSec);
     }
   }
 
-  /** Smooth playhead while playing (transform writes only). */
+  /** Playhead while playing: 30 fps cap (was 60), transform writes on
+   *  cached refs, paused while hidden (tick keeps Media Session). */
   private ensureWaveformRaf(): void {
-    if (this.player.state === "playing") {
+    const visible = typeof document === "undefined" || !document.hidden;
+    if (this.player.state === "playing" && visible) {
       if (this.waveformRaf === null && typeof requestAnimationFrame !== "undefined") {
-        const step = () => {
+        const step = (now: number) => {
           this.waveformRaf = null;
           if (this.player.state !== "playing") return;
-          this.syncWaveforms();
+          if (now - this.waveformRafAt >= 33) {
+            this.waveformRafAt = now;
+            this.syncWaveforms();
+          }
           this.ensureWaveformRaf();
         };
         this.waveformRaf = requestAnimationFrame(step);
@@ -2651,7 +2749,7 @@ export class App {
       }
       if (!list.children.length) list.append(el("p", "meta", "No songs match."));
     };
-    search.oninput = draw; draw();
+    search.oninput = debounce(draw); draw();
     section.append(search, list);
     section.append(this.batchSection());
     section.append(this.projectsSection());
@@ -2797,7 +2895,7 @@ export class App {
       if (!models.length) list.append(el("p", "meta", "No models match."));
       for (const model of models) list.append(this.modelCard(model));
     };
-    search.oninput = drawList;
+    search.oninput = debounce(drawList);
     const taskPicker = createPicker({
       ariaLabel: "Filter by task",
       value: "all",
@@ -3446,7 +3544,17 @@ export class App {
       }},
       { title: "Appearance & visual DJ", keywords: "theme accent color animations visualizer 3d dj monitor", build: (box) => {
         const accent = el("input"); accent.type = "color"; accent.value = this.settings.accent;
-        accent.oninput = () => { this.settings.accent = accent.value; saveSettings(this.settings); this.render(); };
+        // Accent drag: CSS var only (was a full render per input tick);
+        // persist + waveform redraw debounced.
+        const accentSettled = debounce(() => {
+          saveSettings(this.settings);
+          this.waveformNodes.forEach(redrawWaveform);
+        }, 200);
+        accent.oninput = () => {
+          this.settings.accent = accent.value;
+          document.documentElement.style.setProperty("--accent", accent.value);
+          accentSettled();
+        };
         const al = el("label", "field", "Accent color"); al.append(accent); box.append(al);
         for (const [key, label] of [["animations", "Animations"], ["visualizer", "Visual DJ visualizer"], ["showResourceMonitor", "Resource monitor"]] as const) {
           const btn = el("button", "", `${label}: ${this.settings[key] ? "on" : "off"}`);
@@ -3518,7 +3626,7 @@ export class App {
         section.append(box);
       }
     };
-    search.oninput = draw; draw();
+    search.oninput = debounce(draw); draw();
     return section;
   }
 
