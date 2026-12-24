@@ -38,6 +38,12 @@ export interface ProjectMeta {
   durationSec: number;
   stems: ProjectStemMeta[];
   loopRegion: { startSec: number; endSec: number; on: boolean } | null;
+  /** Roadmap #7: key/BPM analysis + global transpose + tempo (optional, older projects lack it). */
+  musicTools?: {
+    bpm: number | null; bpmConfidence: number;
+    keyTonic: number | null; keyMode: "major" | "minor" | null; keyConfidence: number;
+    transpose: number; tempo: number;
+  } | null;
   createdAt: number;
   updatedAt: number;
   appVersion: string;
@@ -64,6 +70,7 @@ export interface ProjectSaveInput {
     detached: boolean;
   }[];
   loopRegion: ProjectMeta["loopRegion"];
+  musicTools?: ProjectMeta["musicTools"];
   appVersion: string;
   /** Injectable clock for tests. */
   now?: number;
@@ -302,6 +309,7 @@ export class ProjectStore {
       durationSec: input.durationSec,
       stems: stemMetas,
       loopRegion: input.loopRegion,
+      musicTools: input.musicTools ?? null,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
       appVersion: input.appVersion,

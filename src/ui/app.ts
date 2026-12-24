@@ -2,7 +2,10 @@ import { mergeCatalog, parseModelCsv, searchModels } from "../catalog/csv";
 import { isCompanionModel, isRunnable, isSelectableSeparation } from "../engines/registry";
 import { createSeparationEngine } from "../engines/worker-client";
 import { decodeAudioFile, downloadBlob, encodeWav } from "../audio/audio";
-import { pitchShiftStereo } from "../audio/pitch";
+import { pitchShiftStereo, timeStretchStereo } from "../audio/pitch";
+import {
+  analyzeSong, confidenceLabel, keyName, transposeShift, NOTE_NAMES, type SongAnalysis,
+} from "../audio/analyze";
 import {
   ModelStore, loadActiveModels, loadImportedCsv, loadSettings,
   saveImportedCsv, saveSettings, setActiveModel, type Settings,
@@ -53,6 +56,8 @@ interface StemState {
   /** Detached stems stay visible but are excluded from play + mix export. */
   detached: boolean;
   rendered: Float32Array | null;
+  /** Cache key for `rendered`: effective semitones (own + transpose) @ tempo. */
+  renderedKey?: string;
 }
 
 interface LogEntry { at: string; section: string; message: string; }
@@ -71,6 +76,21 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text 
   if (className) node.className = className;
   if (text) node.textContent = text;
   return node;
+}
+
+const ANALYSIS_CACHE_KEY = "out-of-pitch:analysis";
+function loadCachedAnalysis(songId: string): SongAnalysis | null {
+  try {
+    const map = JSON.parse(localStorage.getItem(ANALYSIS_CACHE_KEY) ?? "{}") as Record<string, SongAnalysis>;
+    return map[songId] ?? null;
+  } catch { return null; }
+}
+function saveCachedAnalysis(songId: string, analysis: SongAnalysis): void {
+  try {
+    const map = JSON.parse(localStorage.getItem(ANALYSIS_CACHE_KEY) ?? "{}") as Record<string, SongAnalysis>;
+    map[songId] = analysis;
+    localStorage.setItem(ANALYSIS_CACHE_KEY, JSON.stringify(map));
+  } catch { /* cache is best-effort */ }
 }
 
 export class App {
@@ -104,6 +124,14 @@ export class App {
   private savingProject = false;
   /** Model that produced the current stems (for project metadata). */
   private stemsModel: { id: string; name: string } | null = null;
+  // Roadmap #7 music tools: detected key/BPM for the current song, a
+  // global transpose offset (added to every stem's own pitch, so
+  // per-stem offsets survive), and tempo (pitch-preserved render).
+  private analysis: SongAnalysis | null = null;
+  private analyzing = false;
+  private transpose = 0;
+  private tempo = 1;
+  private originalRendered: { key: string; pcm: Float32Array } | null = null;
   // Real player (seek/pause/preview + Media Session for the phone's
   // music player). Engine owns the clock; this class renders its state.
   private player = new PlayerEngine({
@@ -198,15 +226,88 @@ export class App {
   }
 
   private playerTracks(mode: PreviewMode): PlayerTrack[] {
+    const bufferScale = this.tempo === 1 ? 1 : 1 / this.tempo;
     if (mode === "original") {
-      return this.source
-        ? [{ pcm: this.source.pcm, sampleRate: this.source.sampleRate, gain: 1 }] : [];
+      if (!this.source) return [];
+      return [{
+        pcm: this.renderOriginal(), sampleRate: this.source.sampleRate, gain: 1, bufferScale,
+      }];
     }
     return this.stems
       .filter((state) => !state.muted && !state.detached)
       .map((state) => ({
-        pcm: this.renderStem(state), sampleRate: state.stem.sampleRate, gain: state.gain,
+        pcm: this.renderStem(state), sampleRate: state.stem.sampleRate,
+        gain: state.gain, bufferScale,
       }));
+  }
+
+  /** Original song at the current tempo (pitch preserved), cached. */
+  private renderOriginal(): Float32Array {
+    if (!this.source) return new Float32Array(0);
+    if (this.tempo === 1) return this.source.pcm;
+    const key = `${this.source.title}@${this.tempo}`;
+    if (this.originalRendered?.key !== key) {
+      this.originalRendered = { key, pcm: timeStretchStereo(this.source.pcm, this.tempo) };
+    }
+    return this.originalRendered.pcm;
+  }
+
+  private invalidateRenders(): void {
+    for (const state of this.stems) { state.rendered = null; state.renderedKey = undefined; }
+    this.originalRendered = null;
+  }
+
+  /** New song: music tools reset, then auto-analyze (cached per song). */
+  private resetMusicTools(autoAnalyze = true): void {
+    this.analysis = null;
+    this.transpose = 0;
+    this.tempo = 1;
+    this.originalRendered = null;
+    void this.player.setRate(1);
+    if (autoAnalyze) this.scheduleAnalysis();
+  }
+
+  private scheduleAnalysis(): void {
+    const source = this.source;
+    if (!source) return;
+    const cached = this.selectedSongId ? loadCachedAnalysis(this.selectedSongId) : null;
+    if (cached) { this.analysis = cached; return; }
+    this.analyzing = true;
+    // Deferred so the song UI paints first; analysis is ~1 s on desktop,
+    // a few seconds on the phone, capped at 90 s of audio.
+    setTimeout(() => {
+      if (this.source !== source) return;
+      this.analysis = analyzeSong(source.pcm, source.sampleRate);
+      this.analyzing = false;
+      if (this.selectedSongId) saveCachedAnalysis(this.selectedSongId, this.analysis);
+      this.addLog("app", `analysis bpm=${this.analysis.bpm} key=${this.analysis.key?.name}`);
+      this.render();
+    }, 60);
+  }
+
+  private analyzeNow(): void {
+    if (this.analyzing) return;
+    const pcm = this.source?.pcm ?? this.stemMixPcm();
+    const sampleRate = this.source?.sampleRate ?? this.stems[0]?.stem.sampleRate;
+    if (!pcm || !sampleRate) return;
+    this.analyzing = true;
+    this.render();
+    setTimeout(() => {
+      this.analysis = analyzeSong(pcm, sampleRate);
+      this.analyzing = false;
+      if (this.selectedSongId && this.source) saveCachedAnalysis(this.selectedSongId, this.analysis);
+      this.addLog("app", `analysis bpm=${this.analysis.bpm} key=${this.analysis.key?.name}`);
+      this.render();
+    }, 30);
+  }
+
+  private stemMixPcm(): Float32Array | null {
+    if (!this.stems.length) return null;
+    const mix = new Float32Array(this.stems[0].stem.pcm.length);
+    for (const state of this.stems) {
+      for (let i = 0; i < mix.length; i++) mix[i] += state.stem.pcm[i] / this.stems.length;
+    }
+    return mix;
   }
 
   /** Mixer edits apply live: restart stems preview at the same position. */
@@ -383,6 +484,7 @@ export class App {
       if (opts.keepStems && this.stems.length) void this.player.setMode("stems");
       this.selectedSongId = song.id;
       saveSelectedSongId(song.id);
+      if (!opts.keepStems) this.resetMusicTools();
       if (!opts.quiet) {
         this.status = `Selected "${song.title}" (${this.source.durationSec.toFixed(1)}s). Pick a separation model below — switching models keeps this song.`;
       }
@@ -407,6 +509,7 @@ export class App {
       // Quota etc.: song still usable this session, just not re-selectable later.
       this.status = `Loaded, but could not save to the song library (${err instanceof Error ? err.message : String(err)}). It will not survive ${this.words.surviveRestart}.`;
     }
+    this.resetMusicTools();
   }
 
   private async loadCatalog(): Promise<void> {
@@ -629,6 +732,7 @@ export class App {
           this.selectedSongId = null;
           this.source = null;
           this.stems = [];
+          this.resetMusicTools(false);
           this.player.load("", 0);
           this.status = song ? `Removed "${song.title}" from the saved songs.` : "Song removed.";
           this.render();
@@ -663,6 +767,7 @@ export class App {
     if (this.source) {
       section.append(el("p", "meta", `Selected song: ${this.source.title} · ${this.source.origin} · ${this.source.durationSec.toFixed(1)}s @ ${(this.source.sampleRate / 1000).toFixed(1)} kHz`));
     }
+    if (this.source || this.stems.length) section.append(this.musicToolsView());
 
     // 2) Model selector — switching it must never clear the song/stems.
     section.append(el("h3", "", "2 · Separation model"));
@@ -1020,6 +1125,119 @@ export class App {
     }
   }
 
+
+  /**
+   * Roadmap #7: key/BPM readout, auto-transpose to a target key, and
+   * tempo. Transpose is a global offset added to each stem's own pitch
+   * (per-stem offsets are kept); tempo renders pitch-preserved audio.
+   */
+  private musicToolsView(): HTMLElement {
+    const wrap = el("div", "music-tools");
+    wrap.append(el("h3", "", "Key, tempo & transpose"));
+    const a = this.analysis;
+    const summary = this.analyzing
+      ? "Analyzing key and tempo…"
+      : a
+        ? `Key: ${a.key ? a.key.name + confidenceLabel(a.key.confidence) : "not detected"}` +
+          ` · ${a.bpm ? `${Math.round(a.bpm)} BPM${confidenceLabel(a.bpmConfidence)}` : "tempo not detected"}`
+        : "Key and tempo not analyzed yet.";
+    const row = el("div", "row");
+    row.append(el("span", "analysis-summary", summary));
+    const analyze = el("button", "", a ? "Re-analyze" : "Analyze");
+    analyze.disabled = this.analyzing || this.separating;
+    analyze.onclick = () => this.analyzeNow();
+    row.append(analyze);
+    wrap.append(row);
+
+    // Auto-transpose: pick a target key, stems shift by shortest path.
+    const targetRow = el("div", "row");
+    const currentTonic = a?.key ? (a.key.tonic + this.transpose + 12) % 12 : null;
+    const picker = createPicker({
+      ariaLabel: "Transpose stems to key",
+      value: a?.key && currentTonic !== null ? `${currentTonic}:${a.key.mode}` : "",
+      placeholder: a?.key ? "Transpose to key…" : "Analyze first to transpose",
+      disabled: !a?.key || this.separating,
+      options: (["major", "minor"] as const).flatMap((mode) =>
+        NOTE_NAMES.map((name, tonic) => ({
+          value: `${tonic}:${mode}`,
+          label: `${name} ${mode}`,
+          group: mode === "major" ? "Major keys" : "Minor keys",
+        }))),
+      onChange: (value) => {
+        if (!a?.key) return;
+        const [tonicText, mode] = value.split(":");
+        const shift = transposeShift(a.key.tonic, Number(tonicText));
+        this.transpose = shift;
+        this.invalidateRenders();
+        const modeNote = mode !== a.key.mode
+          ? ` Transposing cannot turn ${a.key.mode} into ${mode} — the tonic moves, the mode stays ${a.key.mode}.`
+          : "";
+        const qualityNote = Math.abs(shift) >= 5
+          ? " Large shifts can sound strained with the built-in pitch shifter."
+          : "";
+        this.status = shift === 0
+          ? `Stems back in the original key (${a.key.name}).${modeNote}`
+          : `Transposed ${shift > 0 ? "+" : ""}${shift} semitones to ${keyName(Number(tonicText), a.key.mode)}` +
+            `${this.stems.length ? "" : " — applies when you separate"} (per-stem pitch offsets kept).${modeNote}${qualityNote}`;
+        this.render();
+        this.refreshPlayerIfStems();
+      },
+    });
+    targetRow.append(picker);
+    if (this.transpose !== 0) {
+      const reset = el("button", "", `Reset transpose (${this.transpose > 0 ? "+" : ""}${this.transpose} st)`);
+      reset.onclick = () => {
+        this.transpose = 0;
+        this.invalidateRenders();
+        this.status = "Transpose reset — stems back in the original key.";
+        this.render();
+        this.refreshPlayerIfStems();
+      };
+      targetRow.append(reset);
+    }
+    wrap.append(targetRow);
+
+    // Tempo: pitch-preserved render, applies to preview + exports.
+    const tempoRow = el("div", "row tempo-row");
+    tempoRow.append(el("label", "", "Tempo"));
+    const tempo = el("input");
+    tempo.type = "range";
+    tempo.min = "50";
+    tempo.max = "150";
+    tempo.step = "5";
+    tempo.value = String(Math.round(this.tempo * 100));
+    tempo.setAttribute("aria-label", "Tempo (pitch preserved)");
+    const tempoLabel = el("span", "pitch-label", `${this.tempo.toFixed(2)}x`);
+    tempo.oninput = () => { tempoLabel.textContent = `${(Number(tempo.value) / 100).toFixed(2)}x`; };
+    tempo.onchange = () => {
+      this.tempo = Number(tempo.value) / 100;
+      this.invalidateRenders();
+      this.status = this.tempo === 1
+        ? "Tempo back to normal speed."
+        : `Tempo ${this.tempo.toFixed(2)}x, pitch preserved — preview and exports use it. ` +
+          `Rendering the shifted audio can take a few seconds on first play.`;
+      void this.player.setRate(this.tempo).then(() => this.syncPlayerUi());
+      this.renderStatus();
+    };
+    tempoRow.append(tempo, tempoLabel);
+    if (this.tempo !== 1) {
+      const resetTempo = el("button", "", "Reset tempo");
+      resetTempo.onclick = () => {
+        this.tempo = 1;
+        this.invalidateRenders();
+        void this.player.setRate(1).then(() => this.syncPlayerUi());
+        this.render();
+      };
+      tempoRow.append(resetTempo);
+    }
+    wrap.append(tempoRow);
+    if (a?.bpm && this.tempo !== 1) {
+      wrap.append(el("p", "meta",
+        `At ${this.tempo.toFixed(2)}x this plays at about ${Math.round(a.bpm * this.tempo)} BPM.`));
+    }
+    return wrap;
+  }
+
   private stemMixer(): HTMLElement {
     const wrap = el("div", "mixer");
     wrap.append(el("h3", "", "Stems — visual DJ mixer"));
@@ -1084,12 +1302,12 @@ export class App {
     };
     const exportMix = el("button", "", `Export mix ${this.settings.exportFormat.toUpperCase()}`);
     exportMix.onclick = () => {
-      const frames = this.stems[0].stem.pcm.length;
+      const audible = this.stems.filter((state) => !state.muted && !state.detached);
+      const frames = audible.length ? this.renderStem(audible[0]).length : 0;
       const mix = new Float32Array(frames);
-      for (const state of this.stems) {
-        if (state.muted || state.detached) continue;
+      for (const state of audible) {
         const pcm = this.renderStem(state);
-        for (let i = 0; i < frames; i++) mix[i] += pcm[i] * state.gain;
+        for (let i = 0; i < Math.min(frames, pcm.length); i++) mix[i] += pcm[i] * state.gain;
       }
       void this.exportPcm(mix, this.stems[0].stem.sampleRate, "mix");
     };
@@ -1175,6 +1393,15 @@ export class App {
         })),
         loopRegion: this.player.loopRegion
           ? { ...this.player.loopRegion, on: this.player.loopRegionOn } : null,
+        musicTools: {
+          bpm: this.analysis?.bpm ?? null,
+          bpmConfidence: this.analysis?.bpmConfidence ?? 0,
+          keyTonic: this.analysis?.key?.tonic ?? null,
+          keyMode: this.analysis?.key?.mode ?? null,
+          keyConfidence: this.analysis?.key?.confidence ?? 0,
+          transpose: this.transpose,
+          tempo: this.tempo,
+        },
         appVersion: APP_VERSION,
       });
       this.currentProjectId = meta.id;
@@ -1227,6 +1454,22 @@ export class App {
       } else {
         this.loopDraft = {};
       }
+      if (meta.musicTools) {
+        const mt = meta.musicTools;
+        this.analysis = {
+          bpm: mt.bpm, bpmConfidence: mt.bpmConfidence,
+          key: mt.keyTonic !== null && mt.keyMode
+            ? { tonic: mt.keyTonic, mode: mt.keyMode, name: keyName(mt.keyTonic, mt.keyMode), confidence: mt.keyConfidence }
+            : null,
+          analyzedSec: meta.durationSec,
+        };
+        this.transpose = mt.transpose;
+        this.tempo = mt.tempo;
+        this.invalidateRenders();
+        await this.player.setRate(this.tempo);
+      } else {
+        this.resetMusicTools();
+      }
       this.view = "studio";
       this.status = `Project "${meta.name}" loaded: ${meta.stems.length} stems from ${meta.modelName}, ` +
         `mixer settings restored.${originalNote}`;
@@ -1253,9 +1496,18 @@ export class App {
     this.render();
   }
 
+  /**
+   * Stem PCM with its own pitch + global transpose, at the current
+   * tempo (pitch preserved). Cached per (effective semitones, tempo).
+   */
   private renderStem(state: StemState): Float32Array {
-    if (!state.rendered) {
-      state.rendered = state.semitones === 0 ? state.stem.pcm : pitchShiftStereo(state.stem.pcm, state.semitones);
+    const effective = state.semitones + this.transpose;
+    const key = `${effective}@${this.tempo}`;
+    if (!state.rendered || state.renderedKey !== key) {
+      let pcm = effective === 0 ? state.stem.pcm : pitchShiftStereo(state.stem.pcm, effective);
+      if (this.tempo !== 1) pcm = timeStretchStereo(pcm, this.tempo);
+      state.rendered = pcm;
+      state.renderedKey = key;
     }
     return state.rendered;
   }

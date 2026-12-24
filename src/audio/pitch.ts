@@ -103,6 +103,28 @@ function resampleChannel(signal: Float32Array, factor: number, outLength: number
   return out;
 }
 
+/**
+ * Tempo-change interleaved stereo PCM by `rate` (1.25 = 25% faster,
+ * shorter), preserving pitch via the same phase vocoder. Roadmap #7.
+ */
+export function timeStretchStereo(pcm: Float32Array, rate: number): Float32Array {
+  if (rate === 1) return pcm.slice();
+  const frames = pcm.length / 2;
+  const channels: Float32Array[] = [];
+  for (let ch = 0; ch < 2; ch++) {
+    const mono = new Float32Array(frames);
+    for (let i = 0; i < frames; i++) mono[i] = pcm[i * 2 + ch];
+    channels.push(timeStretchChannel(mono, 1 / rate));
+  }
+  const outFrames = Math.min(channels[0].length, channels[1].length);
+  const out = new Float32Array(outFrames * 2);
+  for (let i = 0; i < outFrames; i++) {
+    out[i * 2] = Math.max(-1, Math.min(1, channels[0][i]));
+    out[i * 2 + 1] = Math.max(-1, Math.min(1, channels[1][i]));
+  }
+  return out;
+}
+
 /** Pitch-shift interleaved stereo PCM by `semitones`, preserving duration. */
 export function pitchShiftStereo(pcm: Float32Array, semitones: number): Float32Array {
   if (semitones === 0) return pcm.slice();

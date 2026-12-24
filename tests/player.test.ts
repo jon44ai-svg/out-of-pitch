@@ -11,6 +11,7 @@ import {
 
 class FakeSource implements BufferSourceLike {
   buffer: unknown = null;
+  playbackRate = { value: 1 };
   onended: (() => void) | null = null;
   starts: { when: number; offset: number; duration?: number }[] = [];
   stopped = false;
@@ -278,5 +279,45 @@ describe("player UI regression", () => {
     expect(formatTime(0)).toBe("0:00");
     expect(formatTime(65.9)).toBe("1:05");
     expect(formatTime(600)).toBe("10:00");
+  });
+});
+
+describe("PlayerEngine tempo (roadmap #7)", () => {
+  it("position advances at rate; varispeed track gets playbackRate=rate", async () => {
+    const { ctx, player } = makePlayer();
+    await player.setRate(1.25);
+    await player.play();
+    expect(ctx.sources[0].playbackRate.value).toBeCloseTo(1.25);
+    ctx.currentTime += 8;
+    expect(player.positionSec()).toBeCloseTo(9.94, 1); // 50 ms start gap x rate
+  });
+
+  it("pre-stretched track plays at rate 1 with scaled offset/region", async () => {
+    const ctx = new FakeContext();
+    const player = new PlayerEngine({
+      createContext: () => ctx,
+      getTracks: () => [{ pcm: new Float32Array(48 * 44100 * 2), sampleRate: 44100, gain: 1, bufferScale: 1 / 1.25 }],
+    });
+    player.load("Song", 60);
+    await player.setRate(1.25);
+    await player.setLoopRegion({ startSec: 10, endSec: 20 });
+    await player.play();
+    const start = ctx.sources[ctx.sources.length - 1].starts[0];
+    expect(ctx.sources[ctx.sources.length - 1].playbackRate.value).toBeCloseTo(1);
+    expect(start.offset).toBeCloseTo(8); // 10 song-sec / 1.25
+    expect(start.duration).toBeCloseTo(8); // 10 song-sec region / 1.25 buffer-sec
+    ctx.currentTime += 4;
+    expect(player.positionSec()).toBeCloseTo(14.94, 1);
+  });
+
+  it("setRate clamps 0.5-1.5 and keeps position mid-play", async () => {
+    const { ctx, player } = makePlayer();
+    await player.play();
+    ctx.currentTime += 10;
+    await player.setRate(9);
+    expect(player.rate).toBe(1.5);
+    expect(player.positionSec()).toBeCloseTo(9.94, 1); // 50 ms start gap x rate
+    await player.setRate(0.1);
+    expect(player.rate).toBe(0.5);
   });
 });

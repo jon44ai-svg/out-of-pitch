@@ -291,3 +291,8 @@ input[type="color"]::-moz-color-swatch { border: 1px solid var(--border); border
   background: var(--border); border-radius: 999px;
 }
 .picker-list::-webkit-scrollbar-track, .formats-wrap::-webkit-scrollbar-track { background: transparent; }
+
+/* Roadmap #7 music tools */
+.music-tools { margin: 14px 0; }
+.analysis-summary { font-weight: 600; font-variant-numeric: tabular-nums; }
+.tempo-row input[type="range"] { flex: 1; min-width: 120px; padding: 0; }

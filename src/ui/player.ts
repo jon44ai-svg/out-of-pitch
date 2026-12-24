@@ -20,11 +20,19 @@ export interface PlayerTrack {
   pcm: Float32Array;
   sampleRate: number;
   gain: number;
+  /**
+   * Buffer seconds per song second (roadmap #7 tempo). 1 = normal PCM
+   * (tempo then varispeeds via playbackRate); 1/rate = PCM already
+   * time-stretched to the tempo, so pitch is preserved and the source
+   * plays at rate 1. The player clock always speaks song seconds.
+   */
+  bufferScale?: number;
 }
 
 // Structural subsets of Web Audio so unit tests can inject a fake context.
 export interface BufferSourceLike {
   buffer: unknown;
+  playbackRate?: { value: number };
   onended: (() => void) | null;
   connect(node: unknown): unknown;
   start(when?: number, offset?: number, duration?: number): void;
@@ -67,6 +75,8 @@ export class PlayerEngine {
   /** Active loop region (null = none). Region loop beats whole-song. */
   loopRegion: LoopRegion | null = null;
   loopRegionOn = false;
+  /** Tempo multiplier 0.5-1.5 (roadmap #7); clock stays in song seconds. */
+  rate = 1;
   title = "";
   durationSec = 0;
 
@@ -103,7 +113,7 @@ export class PlayerEngine {
     if (this.state === "playing" && this.ctx) {
       // max(0, ...): sources start 50 ms ahead; position must not dip
       // below the seek target during that gap.
-      return clamp(this.offsetSec + Math.max(0, this.ctx.currentTime - this.startedAtCtx), 0, this.durationSec);
+      return clamp(this.offsetSec + Math.max(0, this.ctx.currentTime - this.startedAtCtx) * this.rate, 0, this.durationSec);
     }
     return clamp(this.offsetSec, 0, this.durationSec);
   }
@@ -171,6 +181,16 @@ export class PlayerEngine {
     else this.deps.onChange?.();
   }
 
+  /** Tempo change; mid-play restarts at the same song position. */
+  async setRate(rate: number): Promise<void> {
+    const next = clamp(rate, 0.5, 1.5);
+    if (next === this.rate) return;
+    const pos = this.positionSec();
+    this.rate = next;
+    if (this.state === "playing") await this.startAt(pos);
+    else this.deps.onChange?.();
+  }
+
   setLoop(loop: boolean): void {
     this.loop = loop;
     this.deps.onChange?.();
@@ -234,8 +254,10 @@ export class PlayerEngine {
     for (const track of tracks) {
       const frames = Math.floor(track.pcm.length / 2);
       if (!frames) continue;
+      const bufferScale = track.bufferScale ?? 1;
       const node = this.ctx.createBufferSource();
       node.buffer = this.bufferFor(track, frames);
+      if (node.playbackRate) node.playbackRate.value = this.rate * bufferScale;
       const gainNode = this.ctx.createGain();
       gainNode.gain.value = track.gain;
       node.connect(gainNode);
@@ -243,14 +265,15 @@ export class PlayerEngine {
       // Region loop: cap every source at the region end so onended
       // fires sample-accurately there and restarts at the start.
       const region = this.activeRegion();
-      const offset = clamp(offsetSec, 0, frames / track.sampleRate);
-      if (region && offset < region.endSec) {
-        node.start(startAt, offset, region.endSec - offset);
+      const offset = clamp(offsetSec * bufferScale, 0, frames / track.sampleRate);
+      if (region && offsetSec < region.endSec) {
+        node.start(startAt, offset, (region.endSec - offsetSec) * bufferScale);
       } else {
         node.start(startAt, offset);
       }
       this.sources.push(node);
-      if (frames > longestFrames) { longestFrames = frames; longest = node; }
+      const songFrames = frames / bufferScale;
+      if (songFrames > longestFrames) { longestFrames = songFrames; longest = node; }
     }
     if (longest) {
       longest.onended = () => {
@@ -350,7 +373,7 @@ export function wireMediaSession(
         session.setPositionState?.({
           duration: player.durationSec,
           position: clamp(player.positionSec(), 0, player.durationSec),
-          playbackRate: 1,
+          playbackRate: player.rate,
         });
       }
     } catch { /* position state is best-effort */ }
