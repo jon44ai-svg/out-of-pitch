@@ -83,6 +83,45 @@ export function encodeWav16(pcm16: Int16Array, sampleRate: number): Blob {
   return new Blob(parts, { type: "audio/wav" });
 }
 
+/**
+ * Downmix interleaved stereo PCM to 16 kHz mono 16-bit WAV — the
+ * Whisper transcription upload (v0.7.35). ~1.9 MB per minute instead
+ * of ~10.6 MB for 44.1 kHz stereo, and the companion script's native
+ * rate. Linear-interpolation resample is fine for speech/singing ASR.
+ * Accepts Float32 (source) or Int16 (stem) without a float copy.
+ */
+export function encodeMono16kWav(
+  pcm: Float32Array | Int16Array, sampleRate: number,
+): Blob {
+  const frames = Math.floor(pcm.length / 2);
+  const outFrames = Math.max(0, Math.floor(frames * 16000 / sampleRate));
+  const mono = new Int16Array(outFrames);
+  const scale = pcm instanceof Int16Array ? 1 : 32767;
+  for (let i = 0; i < outFrames; i++) {
+    const pos = i * sampleRate / 16000;
+    const at = Math.min(frames - 2, Math.floor(pos));
+    const frac = pos - at;
+    const sample = (frame: number) =>
+      ((pcm[frame * 2] as number) + (pcm[frame * 2 + 1] as number)) / 2;
+    const value = (sample(at) * (1 - frac) + sample(at + 1) * frac) * scale;
+    mono[i] = Math.max(-32768, Math.min(32767, Math.round(value)));
+  }
+  const header = new ArrayBuffer(44);
+  const view = new DataView(header);
+  const writeAscii = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+  };
+  const dataBytes = mono.length * 2;
+  writeAscii(0, "RIFF"); view.setUint32(4, 36 + dataBytes, true);
+  writeAscii(8, "WAVE"); writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, 16000, true); view.setUint32(28, 32000, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  writeAscii(36, "data"); view.setUint32(40, dataBytes, true);
+  return new Blob([header, mono.buffer], { type: "audio/wav" });
+}
+
 export function downloadBlob(blob: Blob, fileName: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");

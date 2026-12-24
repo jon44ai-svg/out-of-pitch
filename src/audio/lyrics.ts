@@ -16,7 +16,49 @@ export interface Lyrics {
   /** Synced lines (empty when only plain lyrics exist). */
   lines: LyricLine[];
   plain: string;
-  source: "lrclib";
+  source: "lrclib" | "whisper";
+}
+
+/** One Whisper transcript segment from the companion (v0.7.35). */
+export interface TranscriptSegment {
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+/**
+ * Companion Whisper segments -> karaoke Lyrics. Whisper segments are
+ * phrase-length (often a whole sung line, sometimes two); empty and
+ * duplicate consecutive segments (a known greedy-decode loop on
+ * music) are dropped, times clamped/sorted. Honest by construction:
+ * the UI labels these as machine transcription, not real lyrics.
+ */
+export function transcriptToLyrics(
+  segments: TranscriptSegment[],
+  meta: { title: string; language: string; model: string; durationSec: number },
+): Lyrics {
+  const lines: LyricLine[] = [];
+  for (const segment of segments) {
+    const text = segment.text.replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    const timeSec = Math.max(0, segment.startSec);
+    const previous = lines[lines.length - 1];
+    if (previous && previous.text === text && timeSec - previous.timeSec < 10) {
+      continue; // decode loop repeating the same phrase
+    }
+    lines.push({ timeSec, text });
+  }
+  lines.sort((a, b) => a.timeSec - b.timeSec);
+  return {
+    trackName: meta.title,
+    artistName: `Whisper transcription (${meta.model}, ${meta.language})`,
+    albumName: "",
+    durationSec: meta.durationSec,
+    instrumental: lines.length === 0,
+    lines,
+    plain: lines.map((line) => line.text).join("\n"),
+    source: "whisper",
+  };
 }
 
 const TIMESTAMP = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;

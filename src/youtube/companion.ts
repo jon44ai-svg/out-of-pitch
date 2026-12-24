@@ -149,6 +149,12 @@ export interface CompanionCapabilities {
   qualityModels?: { file: string; downloaded: boolean; downloadNote: string | null }[];
   /** Roadmap #3b: job API (progress/cancel) + companion RAM. */
   jobs?: boolean;
+  /** v0.7.35: Whisper lyrics transcription job type + model state. */
+  transcribe?: boolean;
+  whisperModels?: {
+    id: string; label: string; downloaded: boolean;
+    downloadNote: string | null;
+  }[];
   memory?: { totalBytes: number; freeBytes: number };
 }
 
@@ -224,6 +230,8 @@ export async function separateViaCompanion(
 /** Roadmap #3b job status as reported by POST/GET /jobs. */
 export interface CompanionJob {
   id: string; model: string; heaviness: string;
+  type?: "separate" | "transcribe";
+  language?: string | null;
   status: "queued" | "running" | "done" | "error" | "cancelled";
   stage: string; percent: number | null;
   elapsedSec: number; etaSec: number | null; queuePosition: number;
@@ -243,6 +251,7 @@ const JOB_STAGE_LABELS: Record<string, string> = {
   "downloading-model": "downloading model weights on the companion (first run)",
   "loading-model": "loading model on the companion",
   separating: "separating on the companion",
+  transcribing: "transcribing on the companion (Whisper)",
   "collecting-stems": "collecting stems",
   done: "done", cancelled: "cancelled",
 };
@@ -329,6 +338,92 @@ export async function separateViaCompanionJob(
       return { name: stem.name, wav: new Blob([bytes], { type: "audio/wav" }) };
     }),
     meta: { engine: "audio-separator job" },
+  };
+}
+
+export interface CompanionTranscript {
+  segments: { startSec: number; endSec: number; text: string }[];
+  language: string;
+  durationSec: number;
+  provider?: string;
+  totalMs?: number;
+  model: string;
+}
+
+/**
+ * Whisper lyrics transcription via the companion job API (v0.7.35):
+ * POST /jobs?type=transcribe, poll, fetch segments. AbortSignal
+ * cancels the job on the companion (child killed). An old companion
+ * without the transcribe type 501s with an update hint -- surfaced
+ * as-is, never a fake local fallback (no Whisper in the browser).
+ */
+export async function transcribeViaCompanionJob(
+  companionUrl: string, wav: Blob,
+  modelId: "whisper-base" | "whisper-tiny", language: "auto" | "en" | "he",
+  opts: {
+    onProgress?: (job: CompanionJob) => void;
+    signal?: AbortSignal;
+    pollMs?: number;
+    fetchImpl?: typeof fetch;
+    sleep?: (ms: number) => Promise<void>;
+  } = {},
+): Promise<CompanionTranscript> {
+  const base = companionUrl.replace(/\/$/, "");
+  const doFetch = opts.fetchImpl ?? fetch;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+  let res: Response;
+  try {
+    res = await doFetch(
+      `${base}/jobs?type=transcribe&model=${encodeURIComponent(modelId)}` +
+        `&language=${encodeURIComponent(language)}`,
+      { method: "POST", body: wav, headers: { "Content-Type": "audio/wav" } });
+  } catch {
+    throw new Error(
+      `Companion not reachable at ${companionUrl}. Whisper transcription runs ` +
+        "on the companion: start it (on the phone: zsh companion/termux.zsh) " +
+        "or set the companion URL in Settings.");
+  }
+  const created = await res.json().catch(() => ({})) as
+    CompanionJob & { error?: string };
+  if (!res.ok) {
+    throw new Error(created.error ??
+      `Companion transcription failed (${res.status}). ` +
+      "Update the companion (phone: UPDATE=1 zsh ~/companion-termux.zsh).");
+  }
+  const jobId = created.id;
+  opts.onProgress?.(created);
+  for (;;) {
+    if (opts.signal?.aborted) {
+      await doFetch(`${base}/jobs/${jobId}/cancel`, { method: "POST" }).catch(() => null);
+      throw new CompanionJobCancelledError();
+    }
+    await sleep(opts.pollMs ?? 2000);
+    const statusRes = await doFetch(`${base}/jobs/${jobId}`);
+    const job = await statusRes.json().catch(() => ({})) as
+      CompanionJob & { error?: string };
+    if (!statusRes.ok) {
+      throw new Error(job.error ?? `Companion job status failed (${statusRes.status}).`);
+    }
+    opts.onProgress?.(job);
+    if (job.status === "done") break;
+    if (job.status === "cancelled") throw new CompanionJobCancelledError();
+    if (job.status === "error") {
+      throw new Error(job.error ?? "Companion transcription failed.");
+    }
+  }
+  const resultRes = await doFetch(`${base}/jobs/${jobId}/result`);
+  const data = await resultRes.json().catch(() => ({})) as
+    Partial<CompanionTranscript> & { error?: string };
+  if (!resultRes.ok || !Array.isArray(data.segments)) {
+    throw new Error(data.error ?? `Companion transcript failed (${resultRes.status}).`);
+  }
+  return {
+    segments: data.segments,
+    language: data.language ?? language,
+    durationSec: data.durationSec ?? 0,
+    provider: data.provider,
+    totalMs: data.totalMs,
+    model: data.model ?? modelId,
   };
 }
 

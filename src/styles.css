@@ -321,6 +321,20 @@ input[type="color"]::-moz-color-swatch { border: 1px solid var(--border); border
 /* Roadmap #15 lyrics karaoke + #20 shortcuts. */
 .lyrics { margin: 14px 0; }
 .lyrics-fields input { flex: 1 1 130px; min-width: 110px; }
+/* v0.7.35 Whisper fallback pickers: custom segmented, no native select. */
+.lyrics-transcribe { flex-wrap: wrap; align-items: center; }
+.segmented {
+  display: inline-flex; gap: 2px; padding: 2px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 999px;
+}
+.segmented .seg {
+  border: none; background: transparent; color: var(--muted);
+  border-radius: 999px; padding: 7px 12px; min-height: 36px;
+}
+.segmented .seg.active {
+  background: var(--accent); color: #1a1230; font-weight: 700;
+}
 .lyrics-lines {
   max-height: 320px; overflow-y: auto; display: flex;
   flex-direction: column; gap: 2px; padding: 6px;

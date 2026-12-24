@@ -6,7 +6,7 @@ import {
   nativeJobResumable, nativePlugin, resumeNativeJob, shouldUseNative,
   type NativeJobRecord,
 } from "../engines/native";
-import { decodeAudioFile, downloadBlob, encodeWav } from "../audio/audio";
+import { decodeAudioFile, downloadBlob, encodeMono16kWav, encodeWav } from "../audio/audio";
 import { pitchShiftStereo, timeStretchStereo } from "../audio/pitch";
 import {
   applyMixOffline, clampMix, isAudible, mixDown, type StemEq,
@@ -29,7 +29,7 @@ import {
 } from "../storage/audioLibrary";
 import {
   downloadYoutubeAudio, fetchYoutubeFormats, formatDuration, formatViews,
-  companionModelParam, CompanionJobCancelledError, decideDiscovery, discoverCompanion, fetchCapabilities, fetchSuggestions, formatCompanionJob, isCompanionUnavailable, JobApiUnsupportedError, rankFormats, separateViaCompanion, separateViaCompanionJob, searchYoutube, type CompanionProbe, type YoutubeSearchResult,
+  companionModelParam, CompanionJobCancelledError, decideDiscovery, discoverCompanion, fetchCapabilities, fetchSuggestions, formatCompanionJob, isCompanionUnavailable, JobApiUnsupportedError, rankFormats, separateViaCompanion, separateViaCompanionJob, searchYoutube, transcribeViaCompanionJob, type CompanionProbe, type YoutubeSearchResult,
 } from "../youtube/companion";
 import { currentCapabilities } from "../runtime/capabilities";
 import {
@@ -80,7 +80,7 @@ import {
 } from "../storage/storageManager";
 import {
   clearCachedLyrics, currentLineIndex, fetchLyrics, guessArtistTitle,
-  loadCachedLyrics, saveCachedLyrics, type Lyrics,
+  loadCachedLyrics, saveCachedLyrics, transcriptToLyrics, type Lyrics,
 } from "../audio/lyrics";
 import {
   SHORTCUT_HELP, midiAvailable, resolveShortcut,
@@ -281,6 +281,11 @@ export class App {
   private lyricsSyncOffset = 0;
   private lyricsLineEls: HTMLElement[] = [];
   private lyricsActiveIndex = -2;
+  // v0.7.35: companion Whisper transcription fallback.
+  private lyricsTranscribing = false;
+  private lyricsLanguage: "auto" | "en" | "he" = "auto";
+  private lyricsModel: "whisper-base" | "whisper-tiny" = "whisper-base";
+  private lyricsAbort: AbortController | null = null;
   private selectedStemName: string | null = null;
   private shortcutsHelpOpen = false;
   private batchItems: BatchItem[] = loadBatchQueue();
@@ -1700,13 +1705,102 @@ export class App {
       this.lyricsNote =
         "No lyrics found on LRCLIB for that title/artist/duration. " +
         "Fix the spelling, add the album, or try the original artist name — " +
-        "live/remix versions often have no synced lyrics.";
+        "live/remix versions often have no synced lyrics. " +
+        "Or transcribe the vocals with Whisper on the companion below.";
       this.addLog("app", "lyrics not found");
     } else {
       this.lyricsNote = result.message;
       this.addLog("errors", `lyrics fetch failed: ${result.message}`);
     }
     this.render();
+  }
+
+  /** Vocal stem if separated (cleaner for ASR), else the full mix. */
+  private transcriptionSource(): { wav: Blob; label: string } | null {
+    const vocal = this.stems.find((state) =>
+      ["vocals", "lead-vocals"].includes(state.stem.name) && !state.detached);
+    if (vocal) {
+      return {
+        wav: encodeMono16kWav(vocal.stem.pcm16, vocal.stem.sampleRate),
+        label: `${stemLabel(vocal.stem.name)} stem`,
+      };
+    }
+    if (this.source) {
+      return {
+        wav: encodeMono16kWav(this.source.pcm, this.source.sampleRate),
+        label: "full song (separate vocals first for cleaner lyrics)",
+      };
+    }
+    return null;
+  }
+
+  /**
+   * v0.7.35: Whisper transcription on the companion — the fallback
+   * when LRCLIB has nothing (or the user prefers it). Machine
+   * transcription of singing is rough (base > tiny, Hebrew weaker
+   * than English); the note says so instead of overselling it.
+   */
+  private async transcribeLyrics(): Promise<void> {
+    if (this.lyricsTranscribing) return;
+    const input = this.transcriptionSource();
+    if (!input || !this.source) return;
+    this.lyricsTranscribing = true;
+    this.lyricsAbort = new AbortController();
+    const modelLabel = this.lyricsModel === "whisper-base"
+      ? "Whisper base" : "Whisper tiny";
+    this.lyricsNote =
+      `Transcribing the ${input.label} with ${modelLabel} on the companion… ` +
+      "First run downloads the model there (~77 MB base / ~41 MB tiny).";
+    this.render();
+    try {
+      const transcript = await transcribeViaCompanionJob(
+        this.settings.companionUrl, input.wav,
+        this.lyricsModel, this.lyricsLanguage, {
+          signal: this.lyricsAbort.signal,
+          onProgress: (job) => {
+            this.lyricsNote = formatCompanionJob(job, modelLabel);
+            this.render();
+          },
+        });
+      const lyrics = transcriptToLyrics(transcript.segments, {
+        title: this.lyricsQuery.title || this.source.title,
+        language: transcript.language,
+        model: modelLabel,
+        durationSec: this.source.durationSec,
+      });
+      this.lyrics = lyrics;
+      this.lyricsActiveIndex = -2;
+      const key = this.lyricsSongKey();
+      if (key) {
+        saveCachedLyrics(key, {
+          lyrics, syncOffsetSec: this.lyricsSyncOffset,
+          query: { ...this.lyricsQuery },
+        });
+      }
+      this.lyricsNote = lyrics.lines.length
+        ? `Transcribed ${lyrics.lines.length} lines (${transcript.language}) ` +
+          `from the ${input.label} in ${Math.round((transcript.totalMs ?? 0) / 1000)}s. ` +
+          "Machine transcription of singing is approximate — expect mistakes, " +
+          "more in Hebrew than English; tap a line to seek, nudge sync if needed."
+        : "Whisper heard no singing it could transcribe. Try the vocals stem, " +
+          "the base model, or set the language explicitly.";
+      this.addLog("app",
+        `whisper transcribed lines=${lyrics.lines.length} lang=${transcript.language} ` +
+        `model=${transcript.model} provider=${transcript.provider ?? "?"} ` +
+        `totalMs=${transcript.totalMs ?? "?"}`);
+    } catch (err) {
+      if (err instanceof CompanionJobCancelledError) {
+        this.lyricsNote = "Transcription cancelled.";
+      } else {
+        const message = err instanceof Error ? err.message : String(err);
+        this.lyricsNote = message;
+        this.addLog("errors", `whisper transcription failed: ${message}`);
+      }
+    } finally {
+      this.lyricsTranscribing = false;
+      this.lyricsAbort = null;
+      this.render();
+    }
   }
 
   private lyricsView(): HTMLElement {
@@ -1742,8 +1836,49 @@ export class App {
       fields.append(clear);
     }
     wrap.append(fields);
+    // v0.7.35: Whisper fallback — custom segmented pickers (no native
+    // select), language auto/English/Hebrew, base vs tiny.
+    const transcribeRow = el("div", "row lyrics-transcribe");
+    const picker = <T extends string>(
+      label: string, value: T, options: [T, string][],
+      pick: (next: T) => void,
+    ) => {
+      const group = el("div", "segmented");
+      group.setAttribute("role", "group");
+      group.setAttribute("aria-label", label);
+      for (const [option, text] of options) {
+        const btn = el("button", option === value ? "seg active" : "seg", text);
+        btn.setAttribute("aria-pressed", String(option === value));
+        btn.disabled = this.lyricsTranscribing;
+        btn.onclick = () => { pick(option); this.render(); };
+        group.append(btn);
+      }
+      return group;
+    };
+    transcribeRow.append(
+      picker("Transcription language", this.lyricsLanguage,
+        [["auto", "Auto"], ["en", "English"], ["he", "עברית"]],
+        (next) => { this.lyricsLanguage = next; }),
+      picker("Whisper model", this.lyricsModel,
+        [["whisper-base", "Base · better"], ["whisper-tiny", "Tiny · faster"]],
+        (next) => { this.lyricsModel = next; }),
+    );
+    if (this.lyricsTranscribing) {
+      const cancel = el("button", "", "Cancel transcription");
+      cancel.onclick = () => this.lyricsAbort?.abort();
+      transcribeRow.append(cancel);
+    } else {
+      const input = this.transcriptionSource();
+      const transcribe = el("button", "",
+        input ? `Transcribe ${input.label} (Whisper)` : "Transcribe (Whisper)");
+      transcribe.disabled = !input;
+      transcribe.onclick = () => void this.transcribeLyrics();
+      transcribeRow.append(transcribe);
+    }
+    wrap.append(transcribeRow);
     wrap.append(el("p", "meta", this.lyricsNote ||
-      "Synced lyrics come from LRCLIB (free, no account) and are cached on this device per song."));
+      "Synced lyrics come from LRCLIB (free, no account) and are cached on this device per song. " +
+      "No match? Whisper on the companion can transcribe the vocals (approximate)."));
     const lyrics = this.lyrics;
     if (lyrics?.lines.length) {
       const list = el("div", "lyrics-lines");

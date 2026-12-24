@@ -285,6 +285,58 @@ export const MDX_NATIVE_MODELS = {
   },
 };
 export const isMdxNativeModelId = (name) => Object.hasOwn(MDX_NATIVE_MODELS, name ?? "");
+
+/**
+ * Whisper lyrics transcription (v0.7.35): ONNX Whisper via
+ * whisper_transcribe.py (onnxruntime+numpy, same stack as SCNet).
+ * faster-whisper cannot run in Termux (CTranslate2 publishes no
+ * Android wheels) and whisper.cpp has no Termux package yet, so the
+ * quantized Xenova conversions are the clean route. OpenAI Whisper
+ * weights are MIT; the conversion repos are apache-2.0. Files
+ * download on first use into models/<model-id>/, sha256-pinned
+ * (verified 2026-12-24; tokenizer.json sha computed locally, the HF
+ * API lists no LFS sha for it). Multilingual: Hebrew + English.
+ * base = better lyrics (~77 MB), tiny = faster/rougher (~41 MB).
+ */
+const WHISPER_TOKENIZER = {
+  name: "tokenizer.json", sizeBytes: 2480466,
+  sha256: "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566",
+};
+export const WHISPER_MODELS = {
+  "whisper-base": {
+    label: "Whisper base (multilingual)",
+    downloadNote: "~77 MB downloads on the companion on first transcription",
+    files: [
+      { name: "encoder_model_quantized.onnx", sizeBytes: 23200850,
+        url: "https://huggingface.co/Xenova/whisper-base/resolve/main/onnx/encoder_model_quantized.onnx",
+        sha256: "3e345e977b55620a37c0c2b2af0644e019afdfad562dcf71eb929bb7274285f9" },
+      { name: "decoder_model_merged_quantized.onnx", sizeBytes: 53707539,
+        url: "https://huggingface.co/Xenova/whisper-base/resolve/main/onnx/decoder_model_merged_quantized.onnx",
+        sha256: "a6beb6baabb66f00b6a686d828c95ffca6146d51900cbad0266cad38f64cf861" },
+      { ...WHISPER_TOKENIZER,
+        url: "https://huggingface.co/Xenova/whisper-base/resolve/main/tokenizer.json" },
+    ],
+  },
+  "whisper-tiny": {
+    label: "Whisper tiny (multilingual, faster, rougher)",
+    downloadNote: "~41 MB downloads on the companion on first transcription",
+    files: [
+      { name: "encoder_model_quantized.onnx", sizeBytes: 10124910,
+        url: "https://huggingface.co/Xenova/whisper-tiny/resolve/main/onnx/encoder_model_quantized.onnx",
+        sha256: "fd9d995b9dcb0520f0dbf6cf68651af639fc385f594d9d876e69ca2802dc438e" },
+      { name: "decoder_model_merged_quantized.onnx", sizeBytes: 30727765,
+        url: "https://huggingface.co/Xenova/whisper-tiny/resolve/main/onnx/decoder_model_merged_quantized.onnx",
+        sha256: "6c0c125986b007d2e3734bec84c18bda0152071b90b87fadac6d7764499927a0" },
+      { ...WHISPER_TOKENIZER,
+        url: "https://huggingface.co/Xenova/whisper-tiny/resolve/main/tokenizer.json" },
+    ],
+  },
+};
+export const isWhisperModelId = (name) => Object.hasOwn(WHISPER_MODELS, name ?? "");
+/** Languages the PWA may request; anything else becomes auto-detect. */
+export const WHISPER_LANGUAGES = ["auto", "en", "he"];
+export const normalizeWhisperLanguage = (lang) =>
+  WHISPER_LANGUAGES.includes(lang) ? lang : "auto";
 /** Spleeter companion threads by heaviness (eco 2 / balanced 4 / max 6). */
 export const SPLEETER_THREADS = { eco: 2, balanced: 4, max: 6 };
 export const spleeterThreads = (heaviness) => SPLEETER_THREADS[heaviness] ?? SPLEETER_THREADS.balanced;
@@ -577,7 +629,9 @@ export function jobStatus(job, now = Date.now()) {
   const elapsedSec = job.startedAt
     ? Math.round(((job.finishedAt ?? now) - job.startedAt) / 1000) : 0;
   return {
-    id: job.id, model: job.model, heaviness: job.heaviness,
+    id: job.id, type: job.type ?? "separate",
+    model: job.model, heaviness: job.heaviness,
+    language: job.language ?? null,
     status: job.status, stage: job.stage, percent: job.percent,
     elapsedSec, etaSec: job.status === "running" ? jobEtaSec(job.percent, elapsedSec) : null,
     queuePosition: job.status === "queued" ? jobQueue.indexOf(job.id) + 1 : 0,
@@ -595,15 +649,18 @@ async function pumpJobs() {
   job.status = "running";
   job.startedAt = Date.now();
   try {
-    const { stems } = await runAudioSeparator(job.model, job.wav, job.heaviness, {
+    const opts = {
       onProgress: ({ stage, percent }) => {
         if (stage) job.stage = stage;
         if (percent !== null && percent !== undefined) job.percent = percent;
       },
       registerChild: (child) => { job.child = child; },
-    });
+    };
+    job.result = job.type === "transcribe"
+      ? await runTranscription(job.model, job.wav, job.language, opts)
+      : { stems: (await runAudioSeparator(
+          job.model, job.wav, job.heaviness, opts)).stems };
     if (job.status === "cancelled") return;
-    job.result = { stems };
     job.status = "done";
     job.stage = "done";
     job.percent = 100;
@@ -622,11 +679,18 @@ async function pumpJobs() {
   }
 }
 
-/** Create a queued job for an allowlisted audio-separator model. */
-export function createJob(model, heaviness, wavBuffer) {
+/**
+ * Create a queued job: type "separate" (allowlisted audio-separator
+ * model) or "transcribe" (allowlisted Whisper model + language).
+ * One heavy job at a time either way -- they share the same cores.
+ */
+export function createJob(model, heaviness, wavBuffer, opts = {}) {
   sweepJobs();
   const job = {
     id: randomUUID(), model, heaviness, wav: wavBuffer,
+    type: opts.type === "transcribe" ? "transcribe" : "separate",
+    language: opts.type === "transcribe"
+      ? normalizeWhisperLanguage(opts.language) : null,
     status: "queued", stage: "queued", percent: null,
     createdAt: Date.now(), startedAt: null, finishedAt: null,
     error: null, result: null, child: null,
@@ -913,6 +977,108 @@ async function runMdxSeparation(modelId, wavBuffer, heaviness) {
   }
 }
 
+const WHISPER_INSTALL_HINT =
+  "Whisper transcription needs Python onnxruntime+numpy on the companion: " +
+  "Android/Termux `pkg install python-onnxruntime python-numpy` (then restart " +
+  "the companion); computer `pip install onnxruntime numpy`. Update the " +
+  "companion too (phone: UPDATE=1 zsh ~/companion-termux.zsh).";
+
+/** Parse one whisper_transcribe.py stdout line (pure; unit-tested). */
+export function parseWhisperLine(line) {
+  const text = String(line ?? "").trim();
+  for (const kind of ["progress", "result"]) {
+    if (text.startsWith(`${kind} `)) {
+      try { return { kind, data: JSON.parse(text.slice(kind.length + 1)) }; }
+      catch { return null; }
+    }
+  }
+  return null;
+}
+
+/** Whisper models + whether their files are already downloaded. */
+export async function whisperModelsStatus(modelDir = companionModelDir()) {
+  const { readdir } = await import("node:fs/promises");
+  const status = [];
+  for (const [id, spec] of Object.entries(WHISPER_MODELS)) {
+    let present = [];
+    try { present = await readdir(join(modelDir, id)); } catch { /* none yet */ }
+    status.push({
+      id, label: spec.label,
+      downloaded: spec.files.every((file) => present.includes(file.name)),
+      downloadNote: spec.downloadNote,
+    });
+  }
+  return status;
+}
+
+/**
+ * Whisper transcription job (v0.7.35): spawn whisper_transcribe.py so
+ * window progress streams and cancel kills the child. Returns
+ * {segments, language, durationSec, provider, totalMs, model}.
+ */
+async function runTranscription(modelId, wavBuffer, language, opts = {}) {
+  const spec = WHISPER_MODELS[modelId];
+  const { script, python } = await nativePythonOr501(
+    "whisper_transcribe.py", WHISPER_INSTALL_HINT);
+  const modelDir = join(companionModelDir(), modelId);
+  const downloaded = (await whisperModelsStatus())
+    .find((entry) => entry.id === modelId)?.downloaded;
+  opts.onProgress?.({ stage: downloaded ? "loading-model" : "downloading-model",
+    percent: null });
+  for (const file of spec.files) await ensureModelFile(modelDir, file);
+  const dir = await makeWorkDir();
+  try {
+    const inputPath = join(dir, "input.wav");
+    await writeFile(inputPath, wavBuffer);
+    opts.onProgress?.({ stage: "transcribing", percent: 0 });
+    const result = await new Promise((resolve, reject) => {
+      const child = spawn(python, [script,
+        "--model-dir", modelDir, "--input", inputPath,
+        "--language", normalizeWhisperLanguage(language),
+        "--threads", String(COMPANION_THREADS)],
+        { env: companionThreadEnv() });
+      opts.registerChild?.(child);
+      let tail = "";
+      let parsed = null;
+      const timer = setTimeout(
+        () => child.kill("SIGKILL"), opts.timeoutMs ?? JOB_TIMEOUT_MS);
+      const onData = (chunk) => {
+        const text = String(chunk);
+        tail = (tail + text).slice(-2000);
+        for (const line of text.split(/[\r\n]+/)) {
+          const event = parseWhisperLine(line);
+          if (!event) continue;
+          if (event.kind === "progress") {
+            opts.onProgress?.({ stage: "transcribing",
+              percent: event.data.percent ?? null });
+          } else parsed = event.data;
+        }
+      };
+      child.stdout.on("data", onData);
+      child.stderr.on("data", (chunk) => {
+        tail = (tail + String(chunk)).slice(-2000);
+      });
+      child.on("error", (err) => { clearTimeout(timer); reject(err); });
+      child.on("close", (code, signal) => {
+        clearTimeout(timer);
+        if (code === 0 && parsed) resolve(parsed);
+        else if (signal) {
+          const err = new Error(`Whisper transcription stopped (${signal})`);
+          err.cancelled = true;
+          reject(err);
+        } else reject(new Error(
+          `Whisper transcription failed (${modelId}): ${tail.slice(-600)}`));
+      });
+    });
+    console.log(`whisper ${modelId} language=${result.language} ` +
+      `segments=${result.segments?.length ?? 0} totalMs=${result.totalMs} ` +
+      `provider=${result.provider}`);
+    return { ...result, model: modelId };
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export const COMPANION_VERSION = (() => {
   try { return readFileSync(join(dirname(fileURLToPath(import.meta.url)), "VERSION"), "utf8").trim(); }
   catch { return "unknown"; }
@@ -936,12 +1102,14 @@ const server = createServer(async (req, res) => {
       return json(res, 200, await checkForUpdate());
     }
     if (url.pathname === "/capabilities") {
-      const [sep, scnetPython, qualityModels] =
-        await Promise.all([findAudioSeparator(), findScnetPython(), qualityModelsStatus()]);
+      const [sep, scnetPython, qualityModels, whisperModels] =
+        await Promise.all([findAudioSeparator(), findScnetPython(),
+          qualityModelsStatus(), whisperModelsStatus()]);
       const engines = [
         scnetPython && "SCNet 4-stem (onnxruntime, native)",
         scnetPython && "Spleeter 2/4-stem (onnxruntime XNNPACK/CPU, native)",
         scnetPython && "MDX vocals/karaoke/instrumental (onnxruntime XNNPACK/CPU, native)",
+        scnetPython && "Whisper lyrics transcription (onnxruntime, native)",
         sep && "audio-separator (native)",
       ].filter(Boolean);
       return json(res, 200, {
@@ -957,6 +1125,9 @@ const server = createServer(async (req, res) => {
         // Roadmap #3b: job API (progress/cancel for long quality runs)
         // + RAM so the PWA can warn before a Mel-Band run OOMs.
         jobs: true,
+        // v0.7.35: Whisper transcription job type (lyrics fallback).
+        transcribe: !!scnetPython,
+        whisperModels,
         memory: { totalBytes: totalmem(), freeBytes: freemem() },
         qualityModels,
         hint: engines.length ? null : SCNET_INSTALL_HINT,
@@ -1020,12 +1191,32 @@ const server = createServer(async (req, res) => {
     }
     // Roadmap #3b job API: long quality runs with progress + cancel.
     // POST /jobs?model=&heaviness= (WAV body) -> 202 {id,...};
-    // GET /jobs/:id -> status; GET /jobs/:id/result -> stems;
+    // POST /jobs?type=transcribe&model=whisper-base&language=auto|en|he
+    // (v0.7.35 Whisper lyrics); GET /jobs/:id -> status;
+    // GET /jobs/:id/result -> stems or transcript segments;
     // POST /jobs/:id/cancel. One heavy job at a time, queue reported.
     if (url.pathname === "/jobs" && req.method === "POST") {
       const model = url.searchParams.get("model") || "";
       const heaviness = ["eco", "balanced", "max"].includes(url.searchParams.get("heaviness"))
         ? url.searchParams.get("heaviness") : "eco";
+      if (url.searchParams.get("type") === "transcribe") {
+        if (!isWhisperModelId(model)) {
+          return json(res, 501, { error:
+            `Companion transcription runs Whisper models only; ${model} is not one. ` +
+            `Supported: ${Object.keys(WHISPER_MODELS).join(", ")}. ` +
+            "Update the companion if the app is newer " +
+            "(phone: UPDATE=1 zsh ~/companion-termux.zsh)." });
+        }
+        if (!(await findScnetPython())) {
+          return json(res, 501, { error: WHISPER_INSTALL_HINT });
+        }
+        const chunks = []; for await (const c of req) chunks.push(c);
+        const job = createJob(model, heaviness, Buffer.concat(chunks), {
+          type: "transcribe",
+          language: url.searchParams.get("language") || "auto",
+        });
+        return json(res, 202, jobStatus(job));
+      }
       if (!isAudioSeparatorModelFile(model)) {
         return json(res, 501, { error:
           `Companion jobs run audio-separator models only; ${model} is not one. ` +

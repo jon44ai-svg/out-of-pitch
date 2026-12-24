@@ -1,5 +1,14 @@
 # Termux setup changelog — Jon's realme 11 Pro+ (Dimensity 7050)
 
+## 2026-12-24 (v0.7.35 Whisper transcription)
+- No new Termux packages: Whisper runs on the already-installed
+  `python-onnxruntime` + `python-numpy` via companion/whisper_transcribe.py
+  (faster-whisper impossible — CTranslate2 has no Android wheels;
+  whisper.cpp has no Termux package yet)
+- Model files download on first transcription into
+  ~/.cache/out-of-pitch-companion/models/whisper-{base,tiny}/ (~77/41 MB,
+  sha256-checked); companion update needed: UPDATE=1 zsh ~/companion-termux.zsh
+
 ## 2026-12-24 v0.7.27 companion (cleanup models)
 - No new Termux packages. Companion 0.7.27 allowlists FoxJoy VR cleanup
   models via existing audio-separator: UVR-DeNoise-Lite.pth (~18 MB),
