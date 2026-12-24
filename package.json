@@ -1,6 +1,6 @@
 {
   "name": "out-of-pitch",
-  "version": "0.7.28",
+  "version": "0.7.29",
   "private": true,
   "type": "module",
   "description": "PWA for audio model management, stem separation and per-stem pitch shifting",

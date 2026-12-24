@@ -66,6 +66,13 @@ import { ensembleStems, type EnsembleResult } from "../audio/ensemble";
 import {
   clearAppCaches, clearOpfsDir, measureStorage, type StorageReport,
 } from "../storage/storageManager";
+import {
+  clearCachedLyrics, currentLineIndex, fetchLyrics, guessArtistTitle,
+  loadCachedLyrics, saveCachedLyrics, type Lyrics,
+} from "../audio/lyrics";
+import {
+  SHORTCUT_HELP, midiAvailable, resolveShortcut,
+} from "./shortcuts";
 
 type View = "studio" | "songs" | "library" | "youtube" | "settings";
 
@@ -248,6 +255,16 @@ export class App {
   // Roadmap #11 batch queue: persisted metadata (survives reload;
   // a running item restarts honestly), sequential processing, results
   // auto-saved as projects. Selections are session state.
+  // Roadmap #15 lyrics karaoke + #20 shortcuts.
+  private lyrics: Lyrics | null = null;
+  private lyricsQuery = { title: "", artist: "", album: "" };
+  private lyricsLoading = false;
+  private lyricsNote = "";
+  private lyricsSyncOffset = 0;
+  private lyricsLineEls: HTMLElement[] = [];
+  private lyricsActiveIndex = -2;
+  private selectedStemName: string | null = null;
+  private shortcutsHelpOpen = false;
   private batchItems: BatchItem[] = loadBatchQueue();
   private batchRunning = false;
   private batchModelId: string | null = null;
@@ -441,6 +458,7 @@ export class App {
 
   /** New song: music tools reset, then auto-analyze (cached per song). */
   private resetMusicTools(autoAnalyze = true): void {
+    this.resetLyricsForSong();
     this.analysis = null;
     this.transpose = 0;
     this.tempo = 1;
@@ -625,6 +643,7 @@ export class App {
       this.installPrompt = event as unknown as { prompt(): Promise<void> };
       this.render();
     });
+    document.addEventListener("keydown", (event) => this.onShortcut(event));
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) { this.syncPlayerUi(); }
       else this.ensureWaveformRaf(); // stops rAF while hidden
@@ -967,6 +986,7 @@ export class App {
       banner.append(update, later);
       this.root.append(banner);
     }
+    if (this.shortcutsHelpOpen) this.root.append(this.shortcutsHelpView());
     if (this.source || this.stems.length) this.root.append(this.playerBar());
     this.root.append(main);
     // Cache refs once per render; tick/rAF paths never query the DOM.
@@ -1061,6 +1081,7 @@ export class App {
       section.append(el("p", "meta", `Selected song: ${this.source.title} · ${this.source.origin} · ${this.source.durationSec.toFixed(1)}s @ ${(this.source.sampleRate / 1000).toFixed(1)} kHz`));
     }
     if (this.source || this.stems.length) section.append(this.musicToolsView());
+    if (this.source || this.stems.length) section.append(this.lyricsView());
 
     // 2) Model selector — switching it must never clear the song/stems.
     section.append(el("h3", "", "2 · Separation model"));
@@ -1478,6 +1499,284 @@ export class App {
   }
 
 
+
+  // ---------- Roadmap #15: lyrics karaoke ----------
+  private lyricsSongKey(): string {
+    return this.selectedSongId ?? this.source?.title ?? "";
+  }
+
+  /** New song: restore cached lyrics for it, else prefill the
+   *  search fields from the title guess. Never auto-fetch (network
+   *  + copyright posture: user taps Find). */
+  private resetLyricsForSong(): void {
+    this.lyrics = null;
+    this.lyricsNote = "";
+    this.lyricsSyncOffset = 0;
+    this.lyricsActiveIndex = -2;
+    this.lyricsLineEls = [];
+    const guess = guessArtistTitle(this.source?.title ?? "");
+    this.lyricsQuery = { title: guess.title, artist: guess.artist, album: "" };
+    const key = this.lyricsSongKey();
+    const cached = key ? loadCachedLyrics(key) : null;
+    if (cached) {
+      this.lyrics = cached.lyrics;
+      this.lyricsQuery = { ...cached.query };
+      this.lyricsSyncOffset = cached.syncOffsetSec;
+      this.lyricsNote = "Lyrics restored from this device's cache.";
+    }
+  }
+
+  private async findLyrics(): Promise<void> {
+    if (!this.source || this.lyricsLoading) return;
+    const title = this.lyricsQuery.title.trim();
+    if (!title) {
+      this.lyricsNote = "Type the song title first (artist and album help disambiguate).";
+      this.render();
+      return;
+    }
+    this.lyricsLoading = true;
+    this.lyricsNote = "Searching LRCLIB…";
+    this.render();
+    const result = await fetchLyrics({
+      title, artist: this.lyricsQuery.artist,
+      album: this.lyricsQuery.album, durationSec: this.source.durationSec,
+    });
+    this.lyricsLoading = false;
+    if (result.kind === "found") {
+      this.lyrics = result.lyrics;
+      this.lyricsActiveIndex = -2;
+      const key = this.lyricsSongKey();
+      if (key) {
+        saveCachedLyrics(key, {
+          lyrics: result.lyrics, syncOffsetSec: this.lyricsSyncOffset,
+          query: { ...this.lyricsQuery },
+        });
+      }
+      this.lyricsNote = result.lyrics.instrumental
+        ? "LRCLIB marks this track instrumental."
+        : result.lyrics.lines.length
+          ? `Synced lyrics: ${result.lyrics.trackName} — ${result.lyrics.artistName}. ` +
+            "The current line follows playback (Original and Stems); tap a line to seek."
+          : `Plain lyrics only (no synced timing) for ${result.lyrics.trackName} — ${result.lyrics.artistName}.`;
+      this.addLog("app", `lyrics found synced=${result.lyrics.lines.length} plain=${result.lyrics.plain.length}`);
+    } else if (result.kind === "not-found") {
+      this.lyrics = null;
+      this.lyricsNote =
+        "No lyrics found on LRCLIB for that title/artist/duration. " +
+        "Fix the spelling, add the album, or try the original artist name — " +
+        "live/remix versions often have no synced lyrics.";
+      this.addLog("app", "lyrics not found");
+    } else {
+      this.lyricsNote = result.message;
+      this.addLog("errors", `lyrics fetch failed: ${result.message}`);
+    }
+    this.render();
+  }
+
+  private lyricsView(): HTMLElement {
+    const wrap = el("div", "lyrics");
+    wrap.append(el("h3", "", "Lyrics — karaoke"));
+    const fields = el("div", "row lyrics-fields");
+    const mkField = (label: string, key: "title" | "artist" | "album") => {
+      const input = el("input");
+      input.type = "text";
+      input.value = this.lyricsQuery[key];
+      input.placeholder = label;
+      input.setAttribute("aria-label", `Lyrics search ${label}`);
+      input.oninput = () => { this.lyricsQuery[key] = input.value; };
+      return input;
+    };
+    fields.append(
+      mkField("Song title", "title"), mkField("Artist", "artist"),
+      mkField("Album (optional)", "album"));
+    const find = el("button", "primary",
+      this.lyricsLoading ? "Searching…" : this.lyrics ? "Search again" : "Find lyrics");
+    find.disabled = this.lyricsLoading;
+    find.onclick = () => void this.findLyrics();
+    fields.append(find);
+    if (this.lyrics) {
+      const clear = el("button", "", "Clear");
+      clear.onclick = () => {
+        const key = this.lyricsSongKey();
+        if (key) clearCachedLyrics(key);
+        this.lyrics = null;
+        this.lyricsNote = "Lyrics cleared for this song.";
+        this.render();
+      };
+      fields.append(clear);
+    }
+    wrap.append(fields);
+    wrap.append(el("p", "meta", this.lyricsNote ||
+      "Synced lyrics come from LRCLIB (free, no account) and are cached on this device per song."));
+    const lyrics = this.lyrics;
+    if (lyrics?.lines.length) {
+      const list = el("div", "lyrics-lines");
+      this.lyricsLineEls = lyrics.lines.map((line) => {
+        const node = el("button", "lyrics-line", line.text || "♪");
+        node.title = `Seek to ${formatTime(line.timeSec)}`;
+        node.onclick = () => void this.player.seek(
+          Math.max(0, line.timeSec - this.lyricsSyncOffset));
+        list.append(node);
+        return node;
+      });
+      wrap.append(list);
+      const offsetRow = el("div", "row");
+      const nudge = (delta: number) => {
+        this.lyricsSyncOffset = Math.round((this.lyricsSyncOffset + delta) * 10) / 10;
+        this.lyricsActiveIndex = -2;
+        const key = this.lyricsSongKey();
+        if (key && this.lyrics) {
+          saveCachedLyrics(key, {
+            lyrics: this.lyrics, syncOffsetSec: this.lyricsSyncOffset,
+            query: { ...this.lyricsQuery },
+          });
+        }
+        this.render();
+      };
+      const earlier = el("button", "", "Lyrics earlier −0.5s");
+      earlier.onclick = () => nudge(-0.5);
+      const later = el("button", "", "Lyrics later +0.5s");
+      later.onclick = () => nudge(0.5);
+      offsetRow.append(earlier, later, el("span", "meta",
+        this.lyricsSyncOffset === 0 ? "Sync offset 0s"
+          : `Sync offset ${this.lyricsSyncOffset > 0 ? "+" : ""}${this.lyricsSyncOffset.toFixed(1)}s`));
+      wrap.append(offsetRow);
+      this.lyricsActiveIndex = -2;
+      queueMicrotask(() => this.syncLyricsHighlight());
+    } else if (lyrics?.plain) {
+      const plain = el("div", "lyrics-plain", lyrics.plain);
+      wrap.append(plain);
+    }
+    return wrap;
+  }
+
+  /** Highlight the line being sung. Cheap: only touches DOM when
+   *  the active line changes; scrolls only while playing. */
+  private syncLyricsHighlight(): void {
+    const lines = this.lyrics?.lines;
+    if (!lines?.length || !this.lyricsLineEls.length) return;
+    const index = currentLineIndex(
+      lines, this.player.positionSec(), this.lyricsSyncOffset);
+    if (index === this.lyricsActiveIndex) return;
+    const previous = this.lyricsLineEls[this.lyricsActiveIndex];
+    previous?.classList.remove("active");
+    this.lyricsActiveIndex = index;
+    const node = this.lyricsLineEls[index];
+    if (node?.isConnected) {
+      node.classList.add("active");
+      if (this.player.state === "playing") {
+        node.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+    }
+  }
+
+  // ---------- Roadmap #20: keyboard shortcuts ----------
+  private selectedStem(): StemState | null {
+    return this.stems.find((st) => st.stem.name === this.selectedStemName)
+      ?? this.stems[0] ?? null;
+  }
+
+  private onShortcut(event: KeyboardEvent): void {
+    const action = resolveShortcut(event);
+    if (!action) return;
+    if (action.kind === "close-help") {
+      if (this.shortcutsHelpOpen) {
+        this.shortcutsHelpOpen = false;
+        this.render();
+      }
+      return;
+    }
+    event.preventDefault();
+    switch (action.kind) {
+      case "toggle-play":
+        if (this.source || this.stems.length) void this.player.toggle();
+        break;
+      case "seek":
+        void this.player.seekBy(action.deltaSec);
+        break;
+      case "loop-a":
+      case "loop-b": {
+        const pos = this.player.positionSec();
+        if (action.kind === "loop-a") this.loopDraft.a = pos;
+        else this.loopDraft.b = pos;
+        const { a, b } = this.loopDraft;
+        if (a !== undefined && b !== undefined && b - a >= 0.5) {
+          this.applyLoopRegion({ startSec: a, endSec: b });
+        } else {
+          this.status = action.kind === "loop-a"
+            ? `Loop A set at ${formatTime(pos)} — press ] at the loop end.`
+            : `Loop B set at ${formatTime(pos)} — press [ at the loop start (B must be after A).`;
+          this.renderStatus();
+          this.syncPlayerUi();
+        }
+        break;
+      }
+      case "solo-stem": {
+        const state = this.stems[action.index];
+        if (!state) break;
+        this.selectedStemName = state.stem.name;
+        state.solo = !state.solo;
+        this.status = `${stemLabel(state.stem.name)} solo ${state.solo ? "on" : "off"} (selected stem).`;
+        this.render();
+        this.refreshPlayerIfStems();
+        break;
+      }
+      case "mute-selected": {
+        const state = this.selectedStem();
+        if (!state) break;
+        this.selectedStemName = state.stem.name;
+        state.muted = !state.muted;
+        this.status = `${stemLabel(state.stem.name)} ${state.muted ? "muted" : "unmuted"}.`;
+        this.render();
+        this.refreshPlayerIfStems();
+        break;
+      }
+      case "pitch-selected": {
+        const state = this.selectedStem();
+        if (!state) break;
+        this.selectedStemName = state.stem.name;
+        const next = Math.max(-12, Math.min(12, state.semitones + action.delta));
+        if (next === state.semitones) break;
+        state.semitones = next;
+        this.status = `${stemLabel(state.stem.name)} pitch ${next > 0 ? "+" : ""}${next} st.`;
+        this.render();
+        this.schedulePitchPreview(state);
+        this.scheduleFullPitchRender(state);
+        break;
+      }
+      case "help":
+        this.shortcutsHelpOpen = !this.shortcutsHelpOpen;
+        this.render();
+        break;
+    }
+  }
+
+  private shortcutsHelpView(): HTMLElement {
+    const overlay = el("div", "shortcuts-overlay");
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-label", "Keyboard shortcuts");
+    const card = el("div", "shortcuts-card");
+    card.append(el("h3", "", "Keyboard shortcuts"));
+    const list = el("div", "shortcut-list");
+    for (const item of SHORTCUT_HELP) {
+      const row = el("div", "row");
+      row.append(el("kbd", "", item.keys), el("span", "", item.action));
+      list.append(row);
+    }
+    card.append(list);
+    const close = el("button", "primary", "Close");
+    close.onclick = () => { this.shortcutsHelpOpen = false; this.render(); };
+    card.append(close);
+    overlay.append(card);
+    overlay.onclick = (event) => {
+      if (event.target === overlay) {
+        this.shortcutsHelpOpen = false;
+        this.render();
+      }
+    };
+    return overlay;
+  }
+
   /**
    * Roadmap #7: key/BPM readout, auto-transpose to a target key, and
    * tempo. Transpose is a global offset added to each stem's own pitch
@@ -1684,7 +1983,17 @@ export class App {
     for (const state of this.stems) {
       const row = el("div", "stem-row");
       row.dataset.stemName = state.stem.name;
-      row.append(el("strong", "", stemLabel(state.stem.name)));
+      if (state.stem.name === this.selectedStemName) row.classList.add("selected");
+      const stemTitle = el("button", "stem-title", stemLabel(state.stem.name));
+      stemTitle.title = "Select stem (M mutes it, +/− pitch it; keys 1–9 solo)";
+      stemTitle.onclick = () => {
+        this.selectedStemName = state.stem.name;
+        for (const other of this.root.querySelectorAll(".stem-row")) {
+          other.classList.toggle("selected",
+            (other as HTMLElement).dataset.stemName === state.stem.name);
+        }
+      };
+      row.append(stemTitle);
       const pitch = el("input");
       pitch.type = "range";
       pitch.min = "-12";
@@ -2270,6 +2579,7 @@ export class App {
           : "drag waveform to loop a section";
     }
     if (!fromTick || this.waveformRaf === null) this.syncWaveforms();
+    this.syncLyricsHighlight();
     this.ensureWaveformRaf();
   }
 
@@ -3564,6 +3874,20 @@ export class App {
       }},
       { title: "Storage", keywords: "storage space delete models songs projects cache quota opfs free", build: (box) => {
         box.append(this.storageView());
+      }},
+      { title: "Keyboard shortcuts", keywords: "keyboard shortcuts keys hotkeys midi controller space seek loop solo", build: (box) => {
+        const list = el("div", "shortcut-list");
+        for (const item of SHORTCUT_HELP) {
+          const row = el("div", "row");
+          row.append(el("kbd", "", item.keys), el("span", "", item.action));
+          list.append(row);
+        }
+        box.append(list);
+        box.append(el("p", "meta",
+          "Shortcuts work with a hardware keyboard and never fire while you type in a field. " +
+          (midiAvailable(navigator)
+            ? "Web MIDI is available in this browser — controller mapping is planned; it is not wired up yet."
+            : "MIDI controllers need Web MIDI, which this app's WebView does not provide — mapping is documented as a follow-up, not half-wired.")));
       }},
       { title: "Logs", keywords: "logs export copy clipboard debug sections", build: (box) => {
         box.append(el("p", "meta", "Choose sections, then copy or export. Logs stay on this device until you share them."));
