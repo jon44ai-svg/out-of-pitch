@@ -14,7 +14,7 @@ export type DownloadPolicy = "ask" | "always" | "never";
 export type Heaviness = "eco" | "balanced" | "max";
 /** local: separate in browser. companion: PWA is only a client, a faster
  *  native companion server does separation (and YouTube). */
-export type ComputeMode = "local" | "companion";
+export type ComputeMode = "local" | "companion" | "native";
 export type ExportFormat = "wav" | "mp3" | "m4a" | "opus";
 
 export interface Settings {

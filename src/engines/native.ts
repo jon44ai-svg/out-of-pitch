@@ -1,0 +1,270 @@
+import type { AudioModel, Stem } from "../types";
+import { encodeWav } from "../audio/audio";
+import { perfFor, type ProgressDetail, type SeparateOptions, type SeparationEngine } from "./engine";
+
+/**
+ * Roadmap #2 slice 1: native ORT separation in the APK. Whole-job: the
+ * song WAV is staged to app storage in chunks, Java runs Spleeter
+ * (STFT/mask/iSTFT + ORT Android XNNPACK), stem WAVs are read back in
+ * chunks. No per-segment tensor traffic over the Capacitor bridge.
+ * Any native failure (except user cancel) falls back to the worker
+ * engine with the reason reported — never a dead end, never silent.
+ */
+
+export interface NativeStemDescriptor {
+  name: string;
+  modelId: string;
+  file: string;
+  url: string;
+  sha256: string;
+  sizeBytes: number;
+}
+
+export interface NativePlugin {
+  capabilities(): Promise<{ available: boolean; nativeSpleeter?: boolean }>;
+  stageBegin(opts: { jobId: string }): Promise<unknown>;
+  stageChunk(opts: { jobId: string; base64: string }): Promise<unknown>;
+  separateSpleeter(opts: {
+    jobId: string;
+    stems: NativeStemDescriptor[];
+    threads: number;
+    overlapFraction: number;
+  }): Promise<{
+    stems: { name: string; path: string; sizeBytes: number }[];
+    provider: string;
+    threads: number;
+    segmentMsMedian: number;
+  }>;
+  cancel(opts: { jobId: string }): Promise<unknown>;
+  readChunk(opts: { path: string; offset: number; length: number }):
+    Promise<{ base64: string; bytesRead: number }>;
+  cleanup(opts: { jobId: string }): Promise<unknown>;
+  addListener(
+    event: "nativeProgress",
+    cb: (e: { jobId: string; fraction: number; segmentIndex: number; segmentCount: number }) => void,
+  ): Promise<{ remove: () => Promise<void> }>;
+}
+
+/** The Capacitor global the native shell injects; absent in PWA/tests. */
+export function nativePlugin(target: unknown = globalThis): NativePlugin | null {
+  try {
+    const cap = (target as { Capacitor?: { Plugins?: Record<string, unknown> } } | null)?.Capacitor;
+    const plugin = cap?.Plugins?.NativeOrt as NativePlugin | undefined;
+    return plugin && typeof plugin.separateSpleeter === "function" ? plugin : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Routing: native only in the APK, only Spleeter (slice 1), never for a
+ * checkpoint resume (native has no segment checkpoints), and only when
+ * the user picked "native" or hasn't explicitly picked a mode (auto
+ * prefers native for Spleeter; explicit "local" means the web engine).
+ */
+export function shouldUseNative(opts: {
+  nativeApp: boolean;
+  engineKey: string | undefined;
+  computeMode: string;
+  computeModeExplicit: boolean | undefined;
+  resume: boolean;
+}): boolean {
+  if (!opts.nativeApp || opts.engineKey !== "spleeter" || opts.resume) return false;
+  if (opts.computeMode === "native") return true;
+  return opts.computeMode === "local" && !opts.computeModeExplicit;
+}
+
+export function stemDescriptors(model: AudioModel): NativeStemDescriptor[] {
+  const stemNames = model.stems?.length
+    ? model.stems
+    : model.files.map((f) => f.name.split(".")[0]);
+  return stemNames.map((name) => {
+    const file = model.files.find((f) => f.name.toLowerCase().startsWith(name.toLowerCase()));
+    if (!file) throw new Error(`${model.name}: no model file for stem "${name}".`);
+    return {
+      name,
+      modelId: model.id,
+      file: file.name,
+      url: file.url,
+      sha256: file.sha256 ?? "",
+      sizeBytes: file.sizeBytes,
+    };
+  });
+}
+
+const CHUNK_BYTES = 512 * 1024;
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
+export function base64ToBytes(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+/** Parse the 16-bit stereo WAV the native side writes (chunk-walking). */
+export function parseWav16(bytes: Uint8Array): { pcm: Float32Array; sampleRate: number } {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const tag = (offset: number) => String.fromCharCode(
+    bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
+  if (bytes.length < 44 || tag(0) !== "RIFF") throw new Error("Native stem is not a WAV file.");
+  let pos = 12;
+  let sampleRate = 44100;
+  while (pos + 8 <= bytes.length) {
+    const id = tag(pos);
+    const size = view.getUint32(pos + 4, true);
+    if (id === "fmt ") {
+      sampleRate = view.getUint32(pos + 12, true);
+    } else if (id === "data") {
+      const start = pos + 8;
+      const samples = Math.floor(Math.min(size, bytes.length - start) / 2);
+      const pcm = new Float32Array(samples);
+      for (let i = 0; i < samples; i++) pcm[i] = view.getInt16(start + i * 2, true) / 32768;
+      return { pcm, sampleRate };
+    }
+    pos += 8 + size + (size & 1);
+  }
+  throw new Error("Native stem WAV has no data chunk.");
+}
+
+export interface NativeRunMeta {
+  provider: string;
+  threads: number;
+  segmentMsMedian: number;
+}
+
+export class NativeSpleeterEngine implements SeparationEngine {
+  readonly modelId: string;
+  readonly transport = "native" as const;
+  lastMeta: NativeRunMeta | null = null;
+
+  constructor(
+    private readonly model: AudioModel,
+    private readonly plugin: NativePlugin,
+  ) {
+    this.modelId = model.id;
+  }
+
+  async separate(
+    stereoPcm: Float32Array,
+    sampleRate: number,
+    onProgress: (fraction: number, detail?: ProgressDetail) => void,
+    signal?: AbortSignal,
+    options?: SeparateOptions,
+  ): Promise<Stem[]> {
+    if (signal?.aborted) throw new Error("Separation cancelled.");
+    const perf = perfFor(options);
+    const jobId = `job-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+    const onAbort = () => void this.plugin.cancel({ jobId }).catch(() => undefined);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const listener = await this.plugin.addListener("nativeProgress", (e) => {
+      if (e.jobId !== jobId) return;
+      onProgress(e.fraction, { segmentIndex: e.segmentIndex, segmentCount: e.segmentCount });
+    });
+    try {
+      options?.onPhase?.("loading");
+      await this.plugin.stageBegin({ jobId });
+      const wav = new Uint8Array(await encodeWav(stereoPcm, sampleRate).arrayBuffer());
+      for (let offset = 0; offset < wav.length; offset += CHUNK_BYTES) {
+        if (signal?.aborted) throw new Error("Separation cancelled.");
+        await this.plugin.stageChunk({
+          jobId,
+          base64: bytesToBase64(wav.subarray(offset, offset + CHUNK_BYTES)),
+        });
+      }
+      options?.onPhase?.("separating");
+      const result = await this.plugin.separateSpleeter({
+        jobId,
+        stems: stemDescriptors(this.model),
+        threads: Math.max(1, Math.min(6, perf.threads || 4)),
+        overlapFraction: perf.overlapFraction,
+      });
+      this.lastMeta = {
+        provider: result.provider,
+        threads: result.threads,
+        segmentMsMedian: result.segmentMsMedian,
+      };
+      options?.onProvider?.({
+        actualProvider: "native",
+        wasmThreads: result.threads,
+        webgpuError: `${result.provider}, ${result.segmentMsMedian}ms/segment`,
+      });
+      const stems: Stem[] = [];
+      for (const stem of result.stems) {
+        const bytes = new Uint8Array(stem.sizeBytes);
+        let offset = 0;
+        while (offset < stem.sizeBytes) {
+          const chunk = await this.plugin.readChunk({
+            path: stem.path, offset, length: CHUNK_BYTES,
+          });
+          if (chunk.bytesRead <= 0) throw new Error(`Native stem ${stem.name} truncated.`);
+          bytes.set(base64ToBytes(chunk.base64), offset);
+          offset += chunk.bytesRead;
+        }
+        const decoded = parseWav16(bytes);
+        stems.push({ name: stem.name, pcm: decoded.pcm, sampleRate: decoded.sampleRate });
+      }
+      onProgress(1);
+      return stems;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      await listener.remove().catch(() => undefined);
+      await this.plugin.cleanup({ jobId }).catch(() => undefined);
+    }
+  }
+
+  async dispose(): Promise<void> { /* sessions live and die inside the job */ }
+}
+
+/**
+ * Native first, worker fallback on any non-cancel failure. The fallback
+ * reason is reported via onFallback so the UI/log never hide it.
+ */
+export class NativeOrFallbackEngine implements SeparationEngine {
+  readonly modelId: string;
+  readonly transport = "native" as const;
+  readonly workerCapabilities = undefined;
+
+  constructor(
+    private readonly native: NativeSpleeterEngine,
+    private readonly makeFallback: () => Promise<SeparationEngine>,
+    private readonly onFallback?: (reason: string) => void,
+  ) {
+    this.modelId = native.modelId;
+  }
+
+  async separate(
+    stereoPcm: Float32Array,
+    sampleRate: number,
+    onProgress: (fraction: number, detail?: ProgressDetail) => void,
+    signal?: AbortSignal,
+    options?: SeparateOptions,
+  ): Promise<Stem[]> {
+    try {
+      return await this.native.separate(stereoPcm, sampleRate, onProgress, signal, options);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (signal?.aborted || message.includes("cancelled")) throw err;
+      this.onFallback?.(message);
+      onProgress(0);
+      const fallback = await this.makeFallback();
+      try {
+        return await fallback.separate(stereoPcm, sampleRate, onProgress, signal, options);
+      } finally {
+        await fallback.dispose().catch(() => undefined);
+      }
+    }
+  }
+
+  async dispose(): Promise<void> {
+    await this.native.dispose();
+  }
+}

@@ -414,7 +414,7 @@ export async function discoverCompanion(
 export interface DiscoveryDecision {
   companionUrl: string;
   urlChanged: boolean;
-  mode: "local" | "companion";
+  mode: "local" | "companion" | "native";
   switched: boolean;
   reason: string;
 }
@@ -427,7 +427,7 @@ export interface DiscoveryDecision {
  */
 export function decideDiscovery(
   configuredUrl: string,
-  current: "local" | "companion",
+  current: "local" | "companion" | "native",
   explicit: boolean | undefined,
   discovery: CompanionDiscovery,
 ): DiscoveryDecision {
@@ -449,7 +449,7 @@ export function decideDiscovery(
 }
 
 export interface ComputeModeDecision {
-  mode: "local" | "companion";
+  mode: "local" | "companion" | "native";
   switched: boolean;
   reason: string;
 }
@@ -460,7 +460,7 @@ export interface ComputeModeDecision {
  * overridden; unreachable changes nothing.
  */
 export function decideComputeMode(
-  current: "local" | "companion",
+  current: "local" | "companion" | "native",
   explicit: boolean | undefined,
   probe: CompanionProbe,
 ): ComputeModeDecision {

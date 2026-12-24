@@ -1,6 +1,9 @@
 import { mergeCatalog, parseModelCsv, searchModels } from "../catalog/csv";
 import { isCompanionModel, isRunnable, isSelectableSeparation } from "../engines/registry";
 import { createSeparationEngine } from "../engines/worker-client";
+import {
+  NativeOrFallbackEngine, NativeSpleeterEngine, nativePlugin, shouldUseNative,
+} from "../engines/native";
 import { decodeAudioFile, downloadBlob, encodeWav } from "../audio/audio";
 import { pitchShiftStereo, timeStretchStereo } from "../audio/pitch";
 import {
@@ -1392,15 +1395,34 @@ export class App {
       // Roadmap #1: separation runs in a Web Worker so the UI/player stay
       // responsive; in-process fallback only if the worker can't start,
       // with the reason shown (never a silent downgrade).
-      engine = await createSeparationEngine(model, this.store, {
-        onFallback: (reason) => {
-          fallbackNote += `Worker unavailable (${reason}) — separating on the main thread, UI may stutter. `;
-          this.addLog("separation", `worker fallback to main thread: ${reason}`);
-        },
+      const workerFallback = (reason: string) => {
+        fallbackNote += `Worker unavailable (${reason}) — separating on the main thread, UI may stutter. `;
+        this.addLog("separation", `worker fallback to main thread: ${reason}`);
+      };
+      const plugin = nativePlugin();
+      const useNative = !!plugin && shouldUseNative({
+        nativeApp: this.nativeApp,
+        engineKey: model.engine,
+        computeMode: this.settings.computeMode,
+        computeModeExplicit: this.settings.computeModeExplicit,
+        resume: !!opts.resume,
       });
-      const transportNote = engine.transport === "worker"
-        ? " in a worker thread — player and UI stay usable"
-        : " on the main thread";
+      engine = useNative
+        ? new NativeOrFallbackEngine(
+            new NativeSpleeterEngine(model, plugin),
+            () => createSeparationEngine(model, this.store, { onFallback: workerFallback }),
+            (reason) => {
+              fallbackNote += `Native separation failed (${reason}) — separating with the web engine instead. `;
+              this.addLog("separation", `native fallback to worker: ${reason}`);
+              this.progress.label = fallbackNote + `Separating on this device — "${source.title}" with ${model.name}…`;
+              this.renderStatus();
+            })
+        : await createSeparationEngine(model, this.store, { onFallback: workerFallback });
+      const transportNote = engine.transport === "native"
+        ? " natively in the app (XNNPACK) — player and UI stay usable"
+        : engine.transport === "worker"
+          ? " in a worker thread — player and UI stay usable"
+          : " on the main thread";
       this.addLog("separation",
         `transport=${engine.transport} crossOriginIsolated=${globalThis.crossOriginIsolated ?? false}` +
         (engine.workerCapabilities
@@ -3775,6 +3797,7 @@ export class App {
         box.append(resetPerf);
         const mode = createPicker({ ariaLabel: "Compute mode", value: this.settings.computeMode, placeholder: "Compute mode",
           options: [
+            ...(this.nativeApp ? [{ value: "native", label: "This device (native)", hint: "Spleeter runs natively in the app (XNNPACK, fastest on-device); other models use the web engine. Falls back with the reason shown if native fails" }] : []),
             { value: "local", label: this.words.deviceLabel, hint: "separation runs locally, no server needed" },
             { value: "companion", label: "Native companion server (faster)", hint: "SCNet runs natively in the companion (Android Termux onnxruntime counts); other native models need audio-separator. Falls back to this device if the companion cannot separate" },
           ],

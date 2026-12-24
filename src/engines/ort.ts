@@ -88,7 +88,7 @@ export function loadOrt(): Promise<OrtModule> {
  * outcome + failure reason; the UI logs and displays it.
  */
 export interface ProviderInfo {
-  actualProvider: "webgpu" | "wasm";
+  actualProvider: "webgpu" | "wasm" | "native";
   webgpuError?: string;
   wasmThreads: number;
 }
@@ -110,6 +110,7 @@ function recordProvider(info: ProviderInfo): void {
 /** "WebGPU" / "WASM, 1 thread — companion is faster" for status lines. */
 export function formatProviderLabel(info: ProviderInfo): string {
   if (info.actualProvider === "webgpu") return "WebGPU";
+  if (info.actualProvider === "native") return `native, ${info.wasmThreads} threads`;
   const threads = `${info.wasmThreads} thread${info.wasmThreads === 1 ? "" : "s"}`;
   return info.wasmThreads === 1
     ? `WASM, ${threads} — companion is faster`
