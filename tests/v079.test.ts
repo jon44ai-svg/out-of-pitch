@@ -127,7 +127,7 @@ describe("segmented checkpoint + resume", () => {
     expect(detail[0]).toEqual({ segmentIndex: 2, segmentCount: checkpoints.length });
     // Resumed result matches the uninterrupted run.
     for (let i = 0; i < pcm.length; i += 997) {
-      expect(stems[0].pcm[i]).toBeCloseTo(full[0].pcm[i], 5);
+      expect(stems[0].pcm16[i]).toBe(full[0].pcm16[i]);
     }
   });
 });

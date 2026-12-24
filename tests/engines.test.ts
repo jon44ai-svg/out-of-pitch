@@ -1,3 +1,4 @@
+import { stemFloat } from "../src/audio/pcm16";
 import { describe, expect, it, vi } from "vitest";
 import type { AudioModel } from "../src/types";
 import type { ModelStore } from "../src/storage/modelStore";
@@ -64,9 +65,9 @@ describe("Spleeter engine (mocked ORT)", () => {
     const stems = await engine.separate(pcm, 44100, () => undefined);
     expect(stems.map((s) => s.name)).toEqual(["vocals", "accompaniment"]);
     for (const stem of stems) {
-      expect(stem.pcm.length).toBe(pcm.length);
+      expect(stem.pcm16.length).toBe(pcm.length);
       expect(stem.sampleRate).toBe(44100);
-      const peak = Math.max(...stem.pcm.slice(44100, 88200).map(Math.abs));
+      const peak = Math.max(...stemFloat(stem).slice(44100, 88200).map(Math.abs));
       expect(peak).toBeGreaterThan(0.05);
       expect(peak).toBeLessThanOrEqual(1);
     }
@@ -87,11 +88,11 @@ describe("Spleeter 4-stem engine (mocked ORT, bug #3)", () => {
     const pcm = stereoSine(3);
     const stems = await engine.separate(pcm, 44100, () => undefined);
     expect(stems.map((s) => s.name)).toEqual(["vocals", "drums", "bass", "other"]);
-    for (const stem of stems) expect(stem.pcm.length).toBe(pcm.length);
+    for (const stem of stems) expect(stem.pcm16.length).toBe(pcm.length);
     // Masks sum to 1 at every bin, so stems reconstruct the mix (mid-file).
     let maxErr = 0;
     for (let i = 44100; i < 88200; i++) {
-      const sum = stems.reduce((acc, stem) => acc + stem.pcm[i], 0);
+      const sum = stems.reduce((acc, stem) => acc + stem.pcm16[i] / 32768, 0);
       maxErr = Math.max(maxErr, Math.abs(sum - pcm[i]));
     }
     expect(maxErr).toBeLessThan(0.05);
@@ -105,7 +106,7 @@ describe("MDX engine (mocked ORT)", () => {
     const pcm = stereoSine(3);
     const stems = await engine.separate(pcm, 44100, () => undefined);
     expect(stems.map((s) => s.name)).toEqual(["vocals", "accompaniment"]);
-    for (const stem of stems) expect(stem.pcm.length).toBe(pcm.length);
+    for (const stem of stems) expect(stem.pcm16.length).toBe(pcm.length);
     await engine.dispose();
   }, 30_000);
 });

@@ -1,3 +1,4 @@
+import { stemFloat } from "../src/audio/pcm16";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import type { AudioModel } from "../src/types";
@@ -118,7 +119,7 @@ describe("SCNet engine (mocked ORT, integration)", () => {
     const stems = await engine.separate(pcm, 44100, (f) => progress.push(f), undefined, { heaviness: "eco" });
     expect(stems.map((s) => s.name)).toEqual(["drums", "bass", "other", "vocals"]);
     for (const stem of stems) {
-      expect(stem.pcm.length).toBe(pcm.length);
+      expect(stem.pcm16.length).toBe(pcm.length);
       expect(stem.sampleRate).toBe(44100);
     }
     expect(runCalls).toEqual([[1, 4, SCNET_BINS, SCNET_FRAMES]]);
@@ -126,7 +127,7 @@ describe("SCNet engine (mocked ORT, integration)", () => {
     // Stems sum to the input less DC (sine DC ~0), mid-file.
     let maxErr = 0;
     for (let i = 44100; i < 88200; i++) {
-      const sum = stems.reduce((acc, stem) => acc + stem.pcm[i], 0);
+      const sum = stems.reduce((acc, stem) => acc + stem.pcm16[i] / 32768, 0);
       maxErr = Math.max(maxErr, Math.abs(sum - pcm[i]));
     }
     expect(maxErr).toBeLessThan(0.05);

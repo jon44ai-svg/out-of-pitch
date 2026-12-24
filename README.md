@@ -1,8 +1,10 @@
 # out-of-pitch
 
-PWA for managing audio models, separating music into stems, and pitch-shifting
-each stem independently. Everything runs locally in the browser except the
-YouTube source, which goes through a small local companion (see below).
+PWA + Android APK for managing audio models, separating music into stems,
+and pitch-shifting each stem independently. Separation runs on-device
+(browser worker, or native ONNX Runtime in the APK) or via a small local
+companion, which also provides the YouTube source and the quality tier
+(see below).
 
 **Live:** https://jon44ai-svg.github.io/out-of-pitch/ (GitHub Pages, deployed by Actions on every push to `main`)
 
@@ -13,64 +15,111 @@ From v0.7.16 every APK is signed with one stable keystore, so updates
 install in place (uninstall any pre-v0.7.16 APK once first). Signing
 tradeoff + cert fingerprint: [android/signing/README.md](android/signing/README.md).
 
-## What it does (v0.4.2)
+## What it does (v0.7.33)
 
-- **Studio** — pick a song from **Saved songs** (every upload / YouTube fetch
-  is kept in OPFS and stays selectable across model switches and reloads;
-  the song selector is separate from the model selector), or upload a new
-  file; pick a separation model (every catalog model shows its size, exact
-  where verified, `~` where catalogued), separate into stems, then pitch
-  (−12…+12 st) and gain each stem, play them together, export stem/mix WAVs.
-- **Model library** — search/filter the catalog by task, see exact download
-  sizes and licenses, download with progress + sha256 verification into OPFS,
-  delete, and choose the active model per task (separation, voice conversion,
-  pitch DSP, generation, prompt isolation).
-- **CSV import** — import your own model list (`public/models.csv` is the
-  bundled one; format documented in `src/catalog/csv.ts`). Download policy in
-  Settings: ask first (with total size), download automatically, or never.
-- **YouTube source** — search YouTube (song/artist) or paste a URL; the
-  companion searches (`GET /youtube/search`, yt-dlp `ytsearch`) and lists
-  audio formats (codec/container/bitrate/sample rate/size, original
-  language first), you choose the bitrate, it downloads and lands in the
-  Studio. Higher bitrate = better separation input. (Search needs a current
-  companion: on the phone re-run with `UPDATE=1 zsh companion/termux.zsh`.)
-- **PWA** — installable, offline app shell; models persist in OPFS. The
-  version is shown under the title; the shell is network-first and an
-  "update ready" banner appears instead of silently running a stale build.
-  Separation is single-flight (controls disable while running, Cancel only
-  while busy) and ONNX inference is serialized, so a second tap can't fail
-  with "Session already started" (bug #5).
+- **Studio + music player** — pick a song from **Saved songs** (every upload /
+  YouTube fetch is kept in OPFS across model switches and reloads) or upload
+  a new file; pick a separation model, separate into stems, then pitch
+  (−12…+12 st), gain, solo/mute, pan and 3-band EQ each stem. A sticky
+  player bar (all tabs) has play/pause/stop, seek, ±10 s, loop, and
+  Original/Stems preview switching at the same position; Media Session
+  keeps the phone's music player / lock-screen controls in sync. Mixer
+  edits apply live while playing. Keyboard shortcuts (Space, ←/→, `[`/`]`,
+  1–9, M, +/−, `?`) are documented in Settings; MIDI is feature-detected
+  only (no Web MIDI in the Android WebView).
+- **Waveform + loop region** — canvas peaks for the original and each stem
+  (OPFS-cached), drag-select / edge-adjust / tap-seek / double-tap-clear,
+  Set A/B + Loop region toggle, synced playheads.
+- **Key/BPM, transpose, tempo** — on-device analysis (BPM + key, confidence
+  labeled, cached per song), target-key picker transposing all stems by the
+  shortest path, and 0.5–1.5× pitch-preserved tempo (preview + exports).
+- **Pitch preview** — dragging a pitch slider plays a fast granular preview
+  window around the playhead; the full phase-vocoder render crossfades in
+  when ready. Pitch shifting uses the built-in phase vocoder until the
+  Rubber Band license decision (below).
+- **Projects** — save/update a project under the mixer (stems as 16-bit WAV
+  in OPFS, size shown, mixer + loop region + analysis persisted); load or
+  delete from the Songs tab. Export a ZIP (mix + rendered stems +
+  `project.json`) or share single stem/mix WAVs via Web Share / download.
+- **Batch queue + A/B ensemble** — queue songs for sequential separation
+  (model + route pickers, per-item status/cancel, results auto-saved as
+  projects); or separate as B with a second model and A/B/Ensemble-preview
+  the gain-aligned average before keeping A, B, or the ensemble.
+- **Lyrics karaoke** — synced lyrics from LRCLIB (free, no key), highlight
+  following the player clock, tap a line to seek, ±0.5 s sync offset,
+  plain-lyrics fallback, per-song on-device cache.
+- **Model library** — search/filter the catalog by task, exact download
+  sizes and licenses where verified, download with progress + sha256
+  verification into OPFS, delete, active model per task. **CSV import**
+  for your own model list (`public/models.csv` is the bundled one); download
+  policy in Settings (ask / automatic / never). **Storage manager** in
+  Settings shows measured OPFS use by category with per-item delete.
+- **YouTube source** — search YouTube (song/artist, with suggestions) or
+  paste a URL; the companion searches and lists audio formats (codec /
+  container / bitrate / sample rate / size, original language first), you
+  choose the bitrate, it downloads into the Studio. Higher bitrate = better
+  separation input.
+- **Companion discovery** — on start (and via Settings → Find companion)
+  the app probes the configured URL plus loopback ports 8787–8790,
+  identity-checks the service, and persists the found URL. The APK also
+  offers self-update from GitHub Releases.
+- **Cloud sync / backup** — BYOK WebDAV to your own server: settings
+  (minus the device-local companion URL), model picks, imported CSV and
+  project metadata, optionally project ZIPs; merge keeps both sides of a
+  project conflict. The WebDAV password stays device-local (never synced,
+  exported, or logged). An offline backup file export/import carries the
+  same payload without stem audio or password.
+- **PWA** — installable, offline app shell; models/songs/projects persist
+  in OPFS. The version is shown under the title; an "update ready" banner
+  appears instead of silently running a stale build. All controls are
+  in-app (custom pickers/dialogs/sliders — no Android-default widgets).
 
 ## Runnable today vs catalogued
 
-Runnable in-browser now (ONNX Runtime Web, WebGPU→WASM, engines ported from
-Jon's Grayjay fork): **Spleeter 2-stem fp16** (37.5 MiB, MIT),
-**Spleeter 4-stem fp16** (vocals/drums/bass/other, ~75 MiB, MIT weights /
-Apache-2.0 ONNX export), **UVR MDX-Net Voc_FT** (63.7 MiB) and
-**SCNet / SCNet-large 4-stem int8** (12.3 / 43.0 MiB, MIT weights,
-drums/bass/other/vocals; eco heaviness recommended on phone). The Studio
-model picker groups these under "Works in this browser"; catalogued-only
-models sit below, disabled, with size + reason. All controls are in-app
-(custom pickers/dialogs/sliders — no Android-default widgets; only the OS
-file picker itself is the system's, as browsers require). The rest of the catalog — BS-RoFormer,
-Mel-Band RoFormer, HTDemucs, SAM Audio, RVC, Seed-VC, So-VITS-SVC, Rubber
-Band, Stable Audio, AudioLDM — is managed/listed with verified sizes and
-licenses where known; see `docs/research/model-catalog.md` for which are
-browser-feasible, companion-only, or catalog-only, and the license red flags
-(HTDemucs weights are *not* MIT; BS-RoFormer viperx is unlicensed;
-Rubber Band is GPL/commercial). Pitch shifting currently uses a built-in
-phase vocoder (`src/audio/pitch.ts`, unit-tested) until the Rubber Band
-license decision is made.
+Runnable **on-device** (ONNX Runtime Web in a dedicated worker, WebGPU→WASM;
+in the APK, native ONNX Runtime with XNNPACK + a foreground service for
+progress/Cancel, falling back to the worker with the reason shown):
+**Spleeter 2-stem fp16** (37.5 MiB, MIT), **Spleeter 4-stem fp16**
+(vocals/drums/bass/other, ~75 MiB, MIT weights / Apache-2.0 ONNX export),
+**UVR MDX-Net** variants — Voc_FT and Voc_FT_4x, Kim Vocal 2, Inst HQ 3,
+KARA 2 lead/backing (sha256-pinned; Kim/KARA have no per-file license, so
+download-on-demand + credit) — and **SCNet / SCNet-large 4-stem int8**
+(12.3 / 43.0 MiB, MIT weights, drums/bass/other/vocals; eco heaviness
+recommended on phone). The Studio model picker groups models by where they
+run; catalogued-only models sit below, disabled, with size + reason.
 
-## YouTube companion
+Runnable **via the companion** (job API with progress/cancel/queue):
+**HTDemucs** (first run ~80 MB on the companion; weights are
+scientific-use-only, never bundled), **Mel-Band RoFormer Kim** (MIT,
+~913 MB first run, est. 10–15 min eco), and **cleanup** models
+DeNoise-Lite (~18 MB), DeEcho-DeReverb (~224 MB) and De-Echo-Aggressive
+(~127 MB; no per-file license, download-on-demand + credit). Companion
+native Spleeter/MDX/SCNet are also available as a faster route.
+
+The rest of the catalog — BS-RoFormer (viperx unlicensed), SAM Audio, RVC,
+Seed-VC, So-VITS-SVC, Rubber Band, Stable Audio, AudioLDM, DeepFilterNet3 —
+is managed/listed with verified sizes and licenses where known; see
+`docs/research/model-catalog.md`. Blocked on decisions/feasibility, not
+code: **Rubber Band** pitch (GPL/commercial license decision),
+**embedded YouTube** in the APK (NewPipeExtractor / youtubedl-android are
+GPL-3.0; assessment in `docs/research/embedded-companion.md`), **voice
+conversion** (RVC/Seed-VC not cleanly installable in Termux — see
+`docs/research/voice-conversion.md`), and a **Modal cloud** GPU tier
+(pending Jon's signup). Roadmap + per-item status: `docs/ROADMAP.md`,
+`docs/STATUS.md`.
+
+## Companion (YouTube + quality tier)
 
 A browser cannot fetch YouTube audio directly (CORS, forbidden headers,
 signature deciphering, PO tokens) — that's why Grayjay runs its YouTube
-plugin in a native host. This repo mirrors that split: the PWA depends on
-outside code **only for YouTube**, via `companion/server.mjs` on localhost.
+plugin in a native host. This repo mirrors that split via
+`companion/server.mjs` on localhost, which also runs the heavier models
+the browser/APK shouldn't: HTDemucs, Mel-Band Kim and cleanup via a job
+API (`POST /jobs`, progress/cancel/queue), plus native Spleeter/MDX/SCNet
+via `/separate`. The app auto-discovers it on loopback ports 8787–8790.
 
 ```bash
-npm run companion   # http://localhost:8787, needs yt-dlp on PATH (v1)
+npm run companion   # http://localhost:8787, needs yt-dlp on PATH
 ```
 
 On the phone (Termux), use the step-by-step zsh script instead — it installs
@@ -110,7 +159,7 @@ src/audio/      decode/resample, WAV encode, STFT/FFT, phase-vocoder pitch
 src/engines/    separation engine contract + Spleeter/MDX/SCNet (ONNX Runtime Web)
 src/youtube/    companion client (search + formats) + format ranking
 src/ui/         Studio / Library / YouTube / Settings views
-companion/      localhost YouTube source server
+companion/      localhost server: YouTube source + quality-tier jobs + native separation
 public/models.csv  bundled model catalog (import your own in the Library)
 docs/research/  model catalog, Grayjay YouTube source, relevant-repos.xlsx (50 repos, 1k+ stars)
 docs/PERFORMANCE.md  measured DSP timings + phone-vs-computer estimates

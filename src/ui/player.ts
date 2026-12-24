@@ -19,7 +19,8 @@ export type PreviewMode = "original" | "stems";
 export interface PlayerTrack {
   /** Stable id (stem name) so a track can be swapped live (roadmap #9). */
   id?: string;
-  pcm: Float32Array;
+  /** Float render, or Int16 stem storage (scaled on buffer fill). */
+  pcm: Float32Array | Int16Array;
   sampleRate: number;
   gain: number;
   /** Roadmap #12: stereo pan -1..1 and 3-band EQ dB (native nodes). */
@@ -138,7 +139,7 @@ export class PlayerEngine {
   // our own stop() during seek/pause) cannot end the new playback.
   private generation = 0;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
-  private bufferCache = new WeakMap<Float32Array, unknown>();
+  private bufferCache = new WeakMap<Float32Array | Int16Array, unknown>();
 
   constructor(deps: PlayerDeps) {
     this.deps = deps;
@@ -492,7 +493,8 @@ export class PlayerEngine {
       const created = this.ctx.createBuffer(2, frames, track.sampleRate);
       for (let ch = 0; ch < 2; ch++) {
         const data = created.getChannelData(ch);
-        for (let i = 0; i < frames; i++) data[i] = track.pcm[i * 2 + ch];
+        const scale = track.pcm instanceof Int16Array ? 1 / 32768 : 1;
+        for (let i = 0; i < frames; i++) data[i] = track.pcm[i * 2 + ch] * scale;
       }
       buffer = created;
       this.bufferCache.set(track.pcm, buffer);

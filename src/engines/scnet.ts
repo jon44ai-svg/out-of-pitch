@@ -1,3 +1,4 @@
+import { makeStem } from "../audio/pcm16";
 import type { AudioModel, Stem } from "../types";
 import { fft } from "../audio/stft";
 import { perfFor, type ProgressDetail, type SeparateOptions, type ModelFileReader, type SeparationEngine } from "./engine";
@@ -256,7 +257,7 @@ class ScnetEngine implements SeparationEngine {
           pcm[i * 2 + 1] = clamp((pcm[i * 2 + 1] / w) * std);
         }
       }
-      return { name, pcm, sampleRate };
+      return makeStem(name, pcm, sampleRate);
     });
   }
 

@@ -19,7 +19,7 @@ const yieldToUi = (): Promise<void> =>
  * every `yieldEveryBuckets` buckets. Empty input -> all zeros.
  */
 export async function computePeaks(
-  pcm: Float32Array,
+  pcm: Float32Array | Int16Array,
   buckets: number = PEAK_BUCKETS,
   yieldEveryBuckets = 128,
 ): Promise<Float32Array> {
@@ -32,7 +32,7 @@ export async function computePeaks(
     let min = Infinity;
     let max = -Infinity;
     for (let frame = start; frame < end && frame < frames; frame++) {
-      const mono = (pcm[frame * 2] + pcm[frame * 2 + 1]) / 2;
+      const mono = (pcm[frame * 2] + pcm[frame * 2 + 1]) / (pcm instanceof Int16Array ? 65536 : 2);
       if (mono < min) min = mono;
       if (mono > max) max = mono;
     }

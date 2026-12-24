@@ -1,3 +1,4 @@
+import { stemFloat } from "../src/audio/pcm16";
 import { describe, expect, it, vi } from "vitest";
 import { SegmentedEngine } from "../src/engines/engine";
 import { ModelStore } from "../src/storage/modelStore";
@@ -28,9 +29,9 @@ describe("segmented separation driver (integration)", () => {
     const stems = await new FakeEngine().separate(pcm, 44100, (f) => progress.push(f));
     expect(stems.map((s) => s.name)).toEqual(["vocals", "accompaniment"]);
     for (const stem of stems) {
-      expect(stem.pcm.length).toBe(pcm.length);
+      expect(stem.pcm16.length).toBe(pcm.length);
       // Interior samples: 0.5 * 0.8 = 0.4 after overlap normalization.
-      expect(stem.pcm[44100 * 2]).toBeCloseTo(0.4, 5);
+      expect(stem.pcm16[44100 * 2] / 32768).toBeCloseTo(0.4, 3);
     }
     expect(progress[progress.length - 1]).toBe(1);
   });

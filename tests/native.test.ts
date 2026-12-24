@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   NativeOrFallbackEngine, NativeSpleeterEngine, base64ToBytes, bytesToBase64,
-  mdxDescriptor, nativePlugin, parseWav16, scnetDescriptor, shouldUseNative, stemDescriptors,
-  type NativePlugin,
+  listOrphanNativeJobs, mdxDescriptor, nativeJobResumable, nativePlugin,
+  parseWav16, resumeNativeJob, scnetDescriptor, shouldUseNative, stemDescriptors,
+  type NativeJobRecord, type NativePlugin,
 } from "../src/engines/native";
 import { encodeWav } from "../src/audio/audio";
 import type { AudioModel } from "../src/types";
@@ -68,9 +69,9 @@ describe("native WAV + base64 helpers", () => {
     const bytes = new Uint8Array(await encodeWav(pcm, 44100).arrayBuffer());
     const decoded = parseWav16(bytes);
     expect(decoded.sampleRate).toBe(44100);
-    expect(decoded.pcm.length).toBe(6);
-    expect(decoded.pcm[1]).toBeCloseTo(0.5, 3);
-    expect(decoded.pcm[3]).toBeCloseTo(1, 3);
+    expect(decoded.pcm16.length).toBe(6);
+    expect(decoded.pcm16[1] / 32768).toBeCloseTo(0.5, 3);
+    expect(decoded.pcm16[3]).toBe(32767);
   });
   it("base64 round-trips binary", () => {
     const bytes = new Uint8Array([0, 1, 127, 128, 255, 66]);
@@ -134,7 +135,7 @@ describe("native engine + fallback", () => {
     const stems = await engine.separate(new Float32Array(4410 * 2), 44100,
       (f) => progress.push(f));
     expect(stems).toHaveLength(1);
-    expect(stems[0].pcm.length).toBe(4410 * 2);
+    expect(stems[0].pcm16.length).toBe(4410 * 2);
     expect(engine.lastMeta).toEqual({ provider: "xnnpack", threads: 4, segmentMsMedian: 900 });
     expect(progress[progress.length - 1]).toBe(1);
   });
@@ -146,7 +147,7 @@ describe("native engine + fallback", () => {
     }));
     const fallback: SeparationEngine = {
       modelId: model.id,
-      separate: async () => [{ name: "vocals", pcm: new Float32Array(2), sampleRate: 44100 }],
+      separate: async () => [{ name: "vocals", pcm16: new Int16Array(2), sampleRate: 44100 }],
       dispose: async () => undefined,
     };
     const engine = new NativeOrFallbackEngine(native, async () => fallback,
@@ -260,5 +261,98 @@ describe("native engine + fallback", () => {
     await expect(engine.separate(new Float32Array(4), 44100, () => undefined))
       .rejects.toThrow("cancelled");
     expect(fallbackMade).toBe(false);
+  });
+});
+
+describe("native job resume (v0.7.34)", () => {
+  const job = (over: Partial<NativeJobRecord> = {}): NativeJobRecord => ({
+    jobId: "job-1", state: "separating", modelId: model.id,
+    modelName: model.name, engine: "spleeter", songTitle: "Song",
+    startedAt: 1000, segmentIndex: 3, segmentCount: 9,
+    inputBytes: 1000, wavBytes: 1000, ...over,
+  });
+
+  it("resumable only when staged song complete or stems done", () => {
+    expect(nativeJobResumable(job())).toBe(true);
+    expect(nativeJobResumable(job({ state: "done", inputBytes: 0 }))).toBe(true);
+    expect(nativeJobResumable(job({ state: "staging", inputBytes: 400 }))).toBe(false);
+    expect(nativeJobResumable(job({ wavBytes: 0, inputBytes: 0 }))).toBe(false);
+  });
+
+  it("lists orphans newest first", async () => {
+    const plugin = fakePlugin({
+      listJobs: async () => ({ jobs: [job({ jobId: "a", startedAt: 1 }),
+        job({ jobId: "b", startedAt: 2 })] }),
+    });
+    expect((await listOrphanNativeJobs(plugin)).map((j) => j.jobId))
+      .toEqual(["b", "a"]);
+  });
+
+  it("resumes: replays job, reads stems, cleans up", async () => {
+    const stemWav = new Uint8Array(
+      await encodeWav(new Float32Array(882).fill(0.2), 44100).arrayBuffer());
+    let cleaned = "";
+    const plugin = fakePlugin({
+      resumeJob: async ({ jobId }) => {
+        expect(jobId).toBe("job-1");
+        return {
+          stems: [{ name: "vocals", path: "/v.wav", sizeBytes: stemWav.length }],
+          provider: "xnnpack", threads: 4, segmentMsMedian: 800,
+        };
+      },
+      readChunk: async ({ offset, length }) => {
+        const slice = stemWav.subarray(offset, offset + length);
+        return { base64: bytesToBase64(slice), bytesRead: slice.length };
+      },
+      cleanup: async ({ jobId }) => { cleaned = jobId; return {}; },
+    });
+    const progress: number[] = [];
+    const { stems, meta } = await resumeNativeJob(plugin, job(),
+      (f) => progress.push(f));
+    expect(stems[0].pcm16.length).toBe(882);
+    expect(meta.provider).toBe("xnnpack");
+    expect(progress[progress.length - 1]).toBe(1);
+    expect(cleaned).toBe("job-1");
+  });
+
+  it("refuses resume when staging was incomplete, keeps record", async () => {
+    let resumeCalled = false;
+    const plugin = fakePlugin({
+      resumeJob: async () => { resumeCalled = true; throw new Error("no"); },
+    });
+    await expect(resumeNativeJob(plugin,
+      job({ state: "staging", inputBytes: 10 }), () => undefined))
+      .rejects.toThrow(/still being copied/);
+    expect(resumeCalled).toBe(false);
+  });
+
+  it("engine persists meta + requestJson for later resume", async () => {
+    let metaJson = "";
+    let requestJson = "";
+    const stemWav = new Uint8Array(
+      await encodeWav(new Float32Array(882), 44100).arrayBuffer());
+    const plugin = fakePlugin({
+      stageBegin: async (opts) => { metaJson = opts.metaJson ?? ""; return {}; },
+      separateSpleeter: async (opts) => {
+        requestJson = opts.requestJson ?? "";
+        return {
+          stems: [{ name: "vocals", path: "/v.wav", sizeBytes: stemWav.length }],
+          provider: "xnnpack", threads: 4, segmentMsMedian: 1,
+        };
+      },
+      readChunk: async ({ offset, length }) => {
+        const slice = stemWav.subarray(offset, offset + length);
+        return { base64: bytesToBase64(slice), bytesRead: slice.length };
+      },
+    });
+    const engine = new NativeSpleeterEngine(model, plugin);
+    await engine.separate(new Float32Array(882), 44100, () => undefined,
+      undefined, { songTitle: "My Song" });
+    const meta = JSON.parse(metaJson);
+    expect(meta).toMatchObject({ modelId: model.id, songTitle: "My Song" });
+    expect(meta.wavBytes).toBeGreaterThan(44);
+    const request = JSON.parse(requestJson);
+    expect(request.engine).toBe("spleeter");
+    expect(request.stems).toHaveLength(2);
   });
 });

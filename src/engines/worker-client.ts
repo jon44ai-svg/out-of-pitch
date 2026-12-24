@@ -225,7 +225,7 @@ class WorkerSeparationEngine implements SeparationEngine {
             }
             case "done":
               finish(() => resolve(msg.stems.map((s) => ({
-                name: s.name, pcm: new Float32Array(s.pcm), sampleRate: s.sampleRate,
+                name: s.name, pcm16: new Int16Array(s.pcm), sampleRate: s.sampleRate,
               }))));
               break;
             case "cancelled":

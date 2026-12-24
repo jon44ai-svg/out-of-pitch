@@ -4,6 +4,7 @@ import type { PerfMode, PerfModeConfig } from "../runtime/perfConfig";
 import { DEFAULT_PERF_CONFIG } from "../runtime/perfConfig";
 import type { SegmentCheckpoint } from "../storage/checkpoint";
 import type { ProviderInfo } from "./ort";
+import { makeStem } from "../audio/pcm16";
 
 /** Separation engine contract. New models implement this; UI never knows internals. */
 export interface SeparateOptions {
@@ -19,6 +20,8 @@ export interface SeparateOptions {
   onPhase?: (phase: "loading" | "separating") => void;
   /** Actual ORT provider once a session exists (speed bundle). */
   onProvider?: (info: ProviderInfo) => void;
+  /** Song title for native job records (resume offer after app kill). */
+  songTitle?: string;
 }
 
 export interface ProgressDetail {
@@ -133,7 +136,7 @@ export abstract class SegmentedEngine implements SeparationEngine {
           pcm[i * 2 + 1] /= w;
         }
       }
-      result.push({ name, pcm, sampleRate });
+      result.push(makeStem(name, pcm, sampleRate));
     }
     return result;
   }

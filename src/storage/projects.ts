@@ -1,4 +1,5 @@
-import { encodeWav } from "../audio/audio";
+import { encodeWav16 } from "../audio/audio";
+import { makeStem16 } from "../audio/pcm16";
 import type { Stem } from "../types";
 import { clampMix, defaultMix, type StemEq } from "../audio/mixer";
 
@@ -72,7 +73,7 @@ export interface ProjectSaveInput {
   durationSec: number;
   stems: {
     name: string;
-    pcm: Float32Array;
+    pcm16: Int16Array;
     semitones: number;
     gain: number;
     muted: boolean;
@@ -107,8 +108,8 @@ export interface RestoredStemState {
 
 const INDEX_KEY = "out-of-pitch:projects";
 
-/** Parse a 16-bit PCM WAV (as written by encodeWav) back to interleaved f32. */
-export function decodeWavPcm(bytes: ArrayBuffer): { pcm: Float32Array; sampleRate: number } {
+/** Parse a 16-bit PCM WAV (as written by encodeWav16) to Int16 stem PCM. */
+export function decodeWavPcm(bytes: ArrayBuffer): { pcm16: Int16Array; sampleRate: number } {
   const view = new DataView(bytes);
   const ascii = (offset: number, length: number) =>
     String.fromCharCode(...new Uint8Array(bytes, offset, length));
@@ -130,15 +131,15 @@ export function decodeWavPcm(bytes: ArrayBuffer): { pcm: Float32Array; sampleRat
     } else if (chunkId === "data") {
       if (bitsPerSample !== 16) throw new Error(`unsupported WAV bits per sample: ${bitsPerSample}`);
       const samples = Math.floor(chunkSize / 2);
-      const pcm = new Float32Array(samples);
-      for (let i = 0; i < samples; i++) pcm[i] = view.getInt16(dataStart + i * 2, true) / 32767;
+      const pcm16 = new Int16Array(samples);
+      for (let i = 0; i < samples; i++) pcm16[i] = view.getInt16(dataStart + i * 2, true);
       if (channels === 1) {
         // Projects are always stereo; upmix defensively if a file is mono.
-        const stereo = new Float32Array(samples * 2);
-        for (let i = 0; i < samples; i++) { stereo[i * 2] = pcm[i]; stereo[i * 2 + 1] = pcm[i]; }
-        return { pcm: stereo, sampleRate };
+        const stereo = new Int16Array(samples * 2);
+        for (let i = 0; i < samples; i++) { stereo[i * 2] = pcm16[i]; stereo[i * 2 + 1] = pcm16[i]; }
+        return { pcm16: stereo, sampleRate };
       }
-      return { pcm, sampleRate };
+      return { pcm16, sampleRate };
     }
     offset = dataStart + chunkSize + (chunkSize % 2);
   }
@@ -175,13 +176,13 @@ export function removeProject(projects: ProjectMeta[], id: string): ProjectMeta[
 /** Pair loaded stem PCM with the saved mixer settings, in meta order. */
 export function restoreStemStates(
   meta: ProjectMeta,
-  loaded: { name: string; pcm: Float32Array; sampleRate: number }[],
+  loaded: { name: string; pcm16: Int16Array; sampleRate: number }[],
 ): RestoredStemState[] {
   return meta.stems.map((saved, i) => {
     const stem = loaded[i];
     if (!stem) throw new Error(`Project stem "${saved.name}" is missing from storage.`);
     return {
-      stem: { name: saved.name, pcm: stem.pcm, sampleRate: stem.sampleRate },
+      stem: makeStem16(saved.name, stem.pcm16, stem.sampleRate),
       semitones: saved.semitones,
       gain: saved.gain,
       muted: saved.muted,
@@ -310,7 +311,7 @@ export class ProjectStore {
     const stemMetas: ProjectStemMeta[] = input.stems.map((stem, i) => ({
       name: stem.name,
       file: `stem-${i}.wav`,
-      frames: stem.pcm.length / 2,
+      frames: stem.pcm16.length / 2,
       semitones: stem.semitones,
       gain: stem.gain,
       muted: stem.muted,
@@ -322,7 +323,7 @@ export class ProjectStore {
     const bStemMetas: ProjectStemMeta[] = (input.bStems ?? []).map((stem, i) => ({
       name: stem.name,
       file: `bstem-${i}.wav`,
-      frames: stem.pcm.length / 2,
+      frames: stem.pcm16.length / 2,
       semitones: stem.semitones,
       gain: stem.gain,
       muted: stem.muted,
@@ -331,8 +332,8 @@ export class ProjectStore {
       eq: stem.eq ?? defaultMix().eq,
       solo: !!stem.solo,
     }));
-    const wavs = input.stems.map((stem) => encodeWav(stem.pcm, input.sampleRate));
-    const bWavs = (input.bStems ?? []).map((stem) => encodeWav(stem.pcm, input.sampleRate));
+    const wavs = input.stems.map((stem) => encodeWav16(stem.pcm16, input.sampleRate));
+    const bWavs = (input.bStems ?? []).map((stem) => encodeWav16(stem.pcm16, input.sampleRate));
     const meta: ProjectMeta = {
       schema: 1,
       id,
@@ -386,19 +387,19 @@ export class ProjectStore {
   }> {
     const meta = this.list().find((p) => p.id === id);
     if (!meta) throw new Error("That project is no longer in the list.");
-    const loaded: { name: string; pcm: Float32Array; sampleRate: number }[] = [];
+    const loaded: { name: string; pcm16: Int16Array; sampleRate: number }[] = [];
     for (const stem of meta.stems) {
       const blob = await this.backend.read(`${id}/${stem.file}`);
       if (!blob) throw new Error(`Project stem "${stem.name}" is missing from storage — the project cannot be loaded.`);
-      const { pcm, sampleRate } = decodeWavPcm(await blob.arrayBuffer());
-      loaded.push({ name: stem.name, pcm, sampleRate });
+      const { pcm16, sampleRate } = decodeWavPcm(await blob.arrayBuffer());
+      loaded.push({ name: stem.name, pcm16, sampleRate });
     }
-    const bLoaded: { name: string; pcm: Float32Array; sampleRate: number }[] = [];
+    const bLoaded: { name: string; pcm16: Int16Array; sampleRate: number }[] = [];
     for (const stem of meta.bStems ?? []) {
       const blob = await this.backend.read(`${id}/${stem.file}`);
       if (!blob) throw new Error(`Project B stem "${stem.name}" is missing from storage — the project cannot be loaded.`);
-      const { pcm, sampleRate } = decodeWavPcm(await blob.arrayBuffer());
-      bLoaded.push({ name: stem.name, pcm, sampleRate });
+      const { pcm16, sampleRate } = decodeWavPcm(await blob.arrayBuffer());
+      bLoaded.push({ name: stem.name, pcm16, sampleRate });
     }
     const bMeta = { ...meta, stems: meta.bStems ?? [] };
     return {

@@ -2,6 +2,7 @@ import type { AudioModel, Stem } from "../types";
 import { encodeWav } from "../audio/audio";
 import { perfFor, type ProgressDetail, type SeparateOptions, type SeparationEngine } from "./engine";
 import { mdxParamsFor, type MdxParams } from "./mdx";
+import { makeStem16 } from "../audio/pcm16";
 
 /**
  * Roadmap #2: native ORT separation in the APK. Whole-job: the song
@@ -28,44 +29,69 @@ export interface NativeMdxDescriptor {
   params: MdxParams;
 }
 
+/** Persisted native job record (filesDir/native-jobs/<id>/job.json).
+ *  Survives app kill: staged input.wav + request stay on disk, so a
+ *  later launch can offer resume/restart honestly. Segment-level
+ *  checkpoints are NOT persisted (float accumulators ~85 MB/stem;
+ *  write cost + flash wear) — resume re-runs segments from the staged
+ *  song with the model already cached, except state "done" where the
+ *  finished stem WAVs are read back directly. */
+export interface NativeJobRecord {
+  jobId: string;
+  state: "staging" | "separating" | "done" | "failed";
+  modelId: string;
+  modelName: string;
+  engine: string;
+  songTitle: string;
+  startedAt: number;
+  segmentIndex: number;
+  segmentCount: number;
+  inputBytes: number;
+  wavBytes: number;
+  error?: string;
+}
+
+/** Resumable = staged song complete on disk (or stems already done). */
+export function nativeJobResumable(job: NativeJobRecord): boolean {
+  if (job.state === "done") return true;
+  return job.wavBytes > 0 && job.inputBytes >= job.wavBytes;
+}
+
+export interface NativeJobResult {
+  stems: { name: string; path: string; sizeBytes: number }[];
+  provider: string;
+  threads: number;
+  segmentMsMedian: number;
+}
+
 export interface NativePlugin {
   capabilities(): Promise<{ available: boolean; nativeSpleeter?: boolean; nativeMdx?: boolean; nativeScnet?: boolean }>;
-  stageBegin(opts: { jobId: string }): Promise<unknown>;
+  stageBegin(opts: { jobId: string; metaJson?: string }): Promise<unknown>;
+  listJobs(): Promise<{ jobs: NativeJobRecord[] }>;
+  resumeJob(opts: { jobId: string }): Promise<NativeJobResult>;
   stageChunk(opts: { jobId: string; base64: string }): Promise<unknown>;
   separateSpleeter(opts: {
     jobId: string;
     stems: NativeStemDescriptor[];
     threads: number;
     overlapFraction: number;
-  }): Promise<{
-    stems: { name: string; path: string; sizeBytes: number }[];
-    provider: string;
-    threads: number;
-    segmentMsMedian: number;
-  }>;
+    requestJson?: string;
+  }): Promise<NativeJobResult>;
   separateMdx(opts: {
     jobId: string;
     model: NativeStemDescriptor;
     params: MdxParams;
     threads: number;
     overlapFraction: number;
-  }): Promise<{
-    stems: { name: string; path: string; sizeBytes: number }[];
-    provider: string;
-    threads: number;
-    segmentMsMedian: number;
-  }>;
+    requestJson?: string;
+  }): Promise<NativeJobResult>;
   separateScnet(opts: {
     jobId: string;
     model: NativeStemDescriptor;
     threads: number;
     stepFraction: number;
-  }): Promise<{
-    stems: { name: string; path: string; sizeBytes: number }[];
-    provider: string;
-    threads: number;
-    segmentMsMedian: number;
-  }>;
+    requestJson?: string;
+  }): Promise<NativeJobResult>;
   cancel(opts: { jobId: string }): Promise<unknown>;
   readChunk(opts: { path: string; offset: number; length: number }):
     Promise<{ base64: string; bytesRead: number }>;
@@ -181,8 +207,9 @@ export function base64ToBytes(base64: string): Uint8Array {
   return bytes;
 }
 
-/** Parse the 16-bit stereo WAV the native side writes (chunk-walking). */
-export function parseWav16(bytes: Uint8Array): { pcm: Float32Array; sampleRate: number } {
+/** Parse the 16-bit stereo WAV the native side writes (chunk-walking)
+ *  straight into Int16 stem storage — no float intermediate. */
+export function parseWav16(bytes: Uint8Array): { pcm16: Int16Array; sampleRate: number } {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const tag = (offset: number) => String.fromCharCode(
     bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
@@ -197,9 +224,9 @@ export function parseWav16(bytes: Uint8Array): { pcm: Float32Array; sampleRate: 
     } else if (id === "data") {
       const start = pos + 8;
       const samples = Math.floor(Math.min(size, bytes.length - start) / 2);
-      const pcm = new Float32Array(samples);
-      for (let i = 0; i < samples; i++) pcm[i] = view.getInt16(start + i * 2, true) / 32768;
-      return { pcm, sampleRate };
+      const pcm16 = new Int16Array(samples);
+      for (let i = 0; i < samples; i++) pcm16[i] = view.getInt16(start + i * 2, true);
+      return { pcm16, sampleRate };
     }
     pos += 8 + size + (size & 1);
   }
@@ -242,8 +269,15 @@ export class NativeEngine implements SeparationEngine {
     });
     try {
       options?.onPhase?.("loading");
-      await this.plugin.stageBegin({ jobId });
       const wav = new Uint8Array(await encodeWav(stereoPcm, sampleRate).arrayBuffer());
+      await this.plugin.stageBegin({
+        jobId,
+        metaJson: JSON.stringify({
+          modelId: this.model.id, modelName: this.model.name,
+          engine: this.model.engine ?? "", songTitle: options?.songTitle ?? "",
+          wavBytes: wav.length, sampleRate,
+        }),
+      });
       for (let offset = 0; offset < wav.length; offset += CHUNK_BYTES) {
         if (signal?.aborted) throw new Error("Separation cancelled.");
         await this.plugin.stageChunk({
@@ -253,22 +287,31 @@ export class NativeEngine implements SeparationEngine {
       }
       options?.onPhase?.("separating");
       const threads = Math.max(1, Math.min(6, perf.threads || 4));
-      const result = this.model.engine === "scnet"
-        ? await this.plugin.separateScnet({
-            jobId, model: scnetDescriptor(this.model),
-            threads, stepFraction: perf.stepFraction,
-          })
-        : this.model.engine === "mdx"
-        ? await this.plugin.separateMdx({
-            jobId, ...mdxDescriptor(this.model),
-            threads, overlapFraction: perf.overlapFraction,
-          })
-        : await this.plugin.separateSpleeter({
-            jobId,
-            stems: stemDescriptors(this.model),
-            threads,
-            overlapFraction: perf.overlapFraction,
-          });
+      // requestJson persists the exact call in job.json so a later
+      // launch can replay it (resumeJob) after an app kill.
+      let result: NativeJobResult;
+      if (this.model.engine === "scnet") {
+        const args = { model: scnetDescriptor(this.model),
+          threads, stepFraction: perf.stepFraction };
+        result = await this.plugin.separateScnet({
+          jobId, ...args,
+          requestJson: JSON.stringify({ engine: "scnet", ...args }),
+        });
+      } else if (this.model.engine === "mdx") {
+        const args = { ...mdxDescriptor(this.model),
+          threads, overlapFraction: perf.overlapFraction };
+        result = await this.plugin.separateMdx({
+          jobId, ...args,
+          requestJson: JSON.stringify({ engine: "mdx", ...args }),
+        });
+      } else {
+        const args = { stems: stemDescriptors(this.model),
+          threads, overlapFraction: perf.overlapFraction };
+        result = await this.plugin.separateSpleeter({
+          jobId, ...args,
+          requestJson: JSON.stringify({ engine: "spleeter", ...args }),
+        });
+      }
       this.lastMeta = {
         provider: result.provider,
         threads: result.threads,
@@ -279,21 +322,7 @@ export class NativeEngine implements SeparationEngine {
         wasmThreads: result.threads,
         webgpuError: `${result.provider}, ${result.segmentMsMedian}ms/segment`,
       });
-      const stems: Stem[] = [];
-      for (const stem of result.stems) {
-        const bytes = new Uint8Array(stem.sizeBytes);
-        let offset = 0;
-        while (offset < stem.sizeBytes) {
-          const chunk = await this.plugin.readChunk({
-            path: stem.path, offset, length: CHUNK_BYTES,
-          });
-          if (chunk.bytesRead <= 0) throw new Error(`Native stem ${stem.name} truncated.`);
-          bytes.set(base64ToBytes(chunk.base64), offset);
-          offset += chunk.bytesRead;
-        }
-        const decoded = parseWav16(bytes);
-        stems.push({ name: stem.name, pcm: decoded.pcm, sampleRate: decoded.sampleRate });
-      }
+      const stems = await readNativeStems(this.plugin, result);
       onProgress(1);
       return stems;
     } finally {
@@ -304,6 +333,78 @@ export class NativeEngine implements SeparationEngine {
   }
 
   async dispose(): Promise<void> { /* sessions live and die inside the job */ }
+}
+
+/** Read finished stem WAVs back in chunks into Int16 stems. */
+export async function readNativeStems(
+  plugin: NativePlugin, result: NativeJobResult,
+): Promise<Stem[]> {
+  const stems: Stem[] = [];
+  for (const stem of result.stems) {
+    const bytes = new Uint8Array(stem.sizeBytes);
+    let offset = 0;
+    while (offset < stem.sizeBytes) {
+      const chunk = await plugin.readChunk({
+        path: stem.path, offset, length: CHUNK_BYTES,
+      });
+      if (chunk.bytesRead <= 0) throw new Error(`Native stem ${stem.name} truncated.`);
+      bytes.set(base64ToBytes(chunk.base64), offset);
+      offset += chunk.bytesRead;
+    }
+    const decoded = parseWav16(bytes);
+    stems.push(makeStem16(stem.name, decoded.pcm16, decoded.sampleRate));
+  }
+  return stems;
+}
+
+/** Orphaned native jobs from a killed app session, newest first. */
+export async function listOrphanNativeJobs(
+  plugin: NativePlugin,
+): Promise<NativeJobRecord[]> {
+  if (typeof plugin.listJobs !== "function") return [];
+  const { jobs } = await plugin.listJobs();
+  return [...jobs].sort((a, b) => b.startedAt - a.startedAt);
+}
+
+/**
+ * Resume an orphaned native job: state "done" reads stems straight
+ * back; otherwise Java replays the persisted request against the
+ * staged song (segments restart — no segment checkpoints, by design).
+ * Cleans the job dir up on success; on failure the record stays so
+ * the user can retry or discard.
+ */
+export async function resumeNativeJob(
+  plugin: NativePlugin,
+  job: NativeJobRecord,
+  onProgress: (fraction: number, detail?: ProgressDetail) => void,
+  signal?: AbortSignal,
+): Promise<{ stems: Stem[]; meta: NativeRunMeta }> {
+  if (!nativeJobResumable(job)) {
+    throw new Error("That separation was interrupted while the song was still " +
+      "being copied into the app — discard it and separate again.");
+  }
+  const onAbort = () => void plugin.cancel({ jobId: job.jobId }).catch(() => undefined);
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const listener = await plugin.addListener("nativeProgress", (e) => {
+    if (e.jobId !== job.jobId) return;
+    onProgress(e.fraction, { segmentIndex: e.segmentIndex, segmentCount: e.segmentCount });
+  });
+  try {
+    const result = await plugin.resumeJob({ jobId: job.jobId });
+    const stems = await readNativeStems(plugin, result);
+    onProgress(1);
+    await plugin.cleanup({ jobId: job.jobId }).catch(() => undefined);
+    return {
+      stems,
+      meta: {
+        provider: result.provider, threads: result.threads,
+        segmentMsMedian: result.segmentMsMedian,
+      },
+    };
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    await listener.remove().catch(() => undefined);
+  }
 }
 
 /** Slice-1 name kept for callers/tests. */

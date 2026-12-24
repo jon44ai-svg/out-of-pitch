@@ -1,3 +1,4 @@
+import { floatToPcm16, makeStem } from "../src/audio/pcm16";
 import { describe, expect, it } from "vitest";
 import { alignmentGain, ensembleStems, rms } from "../src/audio/ensemble";
 import {
@@ -10,9 +11,7 @@ import type { Stem } from "../src/types";
 // @ts-expect-error companion server is plain ESM without types
 import * as server from "../companion/server.mjs";
 
-const stem = (name: string, pcm: number[]): Stem => ({
-  name, pcm: new Float32Array(pcm), sampleRate: 44100,
-});
+const stem = (name: string, pcm: number[]): Stem => makeStem(name, new Float32Array(pcm), 44100);
 
 describe("A/B ensemble (#13)", () => {
   it("averages matching stems gain-aligned to A", () => {
@@ -21,7 +20,7 @@ describe("A/B ensemble (#13)", () => {
     const result = ensembleStems(a, b);
     expect(result.averaged).toEqual(["vocals"]);
     // B scaled x2 to match A RMS, then mean = A itself.
-    for (const v of result.stems[0].pcm) expect(Math.abs(v)).toBeCloseTo(0.4, 6);
+    for (const v of result.stems[0].pcm16) expect(Math.abs(v / 32768)).toBeCloseTo(0.4, 3);
   });
 
   it("clamps alignment gain so near-silent B is not amplified to noise", () => {
@@ -47,9 +46,9 @@ describe("A/B ensemble (#13)", () => {
     const a = [stem("vocals", [0.4, 0.4, 0.8, 0.8])];
     const b = [stem("vocals", [0.4, 0.4])];
     const result = ensembleStems(a, b);
-    expect(result.stems[0].pcm.length).toBe(4);
-    expect(result.stems[0].pcm[2]).toBeCloseTo(0.8);
-    expect(result.stems[0].pcm[3]).toBeCloseTo(0.8);
+    expect(result.stems[0].pcm16.length).toBe(4);
+    expect(result.stems[0].pcm16[2] / 32768).toBeCloseTo(0.8, 3);
+    expect(result.stems[0].pcm16[3] / 32768).toBeCloseTo(0.8, 3);
   });
 
   it("project round-trips the B set alongside A", async () => {
@@ -64,11 +63,11 @@ describe("A/B ensemble (#13)", () => {
       modelId: "a-model", modelName: "A Model", sampleRate: 44100,
       durationSec: 1, loopRegion: null, appVersion: "0.7.27",
       stems: [{
-        name: "vocals", pcm: new Float32Array([0.1, -0.1, 0.2, -0.2]),
+        name: "vocals", pcm16: floatToPcm16(new Float32Array([0.1, -0.1, 0.2, -0.2])),
         semitones: 0, gain: 1, muted: false, detached: false,
       }],
       bStems: [{
-        name: "vocals", pcm: new Float32Array([0.3, -0.3, 0.1, -0.1]),
+        name: "vocals", pcm16: floatToPcm16(new Float32Array([0.3, -0.3, 0.1, -0.1])),
         semitones: 2, gain: 0.5, muted: false, detached: false,
       }],
       bModelId: "b-model", bModelName: "B Model",
@@ -80,7 +79,7 @@ describe("A/B ensemble (#13)", () => {
     expect(loaded.stems).toHaveLength(1);
     expect(loaded.bStems).toHaveLength(1);
     expect(loaded.bStems[0].semitones).toBe(2);
-    expect(loaded.bStems[0].stem.pcm[0]).toBeCloseTo(0.3, 3);
+    expect(loaded.bStems[0].stem.pcm16[0] / 32768).toBeCloseTo(0.3, 3);
     // Saving again without B drops it from the index.
     const meta2 = await store.save({ ...input, id: meta.id, bStems: null });
     expect(meta2.bStems).toBeUndefined();

@@ -2,7 +2,9 @@ import { mergeCatalog, parseModelCsv, searchModels } from "../catalog/csv";
 import { isCompanionModel, isRunnable, isSelectableSeparation } from "../engines/registry";
 import { createSeparationEngine } from "../engines/worker-client";
 import {
-  NativeOrFallbackEngine, NativeSpleeterEngine, nativePlugin, shouldUseNative,
+  NativeOrFallbackEngine, NativeSpleeterEngine, listOrphanNativeJobs,
+  nativeJobResumable, nativePlugin, resumeNativeJob, shouldUseNative,
+  type NativeJobRecord,
 } from "../engines/native";
 import { decodeAudioFile, downloadBlob, encodeWav } from "../audio/audio";
 import { pitchShiftStereo, timeStretchStereo } from "../audio/pitch";
@@ -72,6 +74,7 @@ import {
 } from "../storage/sync";
 import { shareOrDownload } from "./shareExport";
 import { ensembleStems, type EnsembleResult } from "../audio/ensemble";
+import { makeStem, pcm16ToFloat, stemDurationSec, stemFloat } from "../audio/pcm16";
 import {
   clearAppCaches, clearOpfsDir, measureStorage, type StorageReport,
 } from "../storage/storageManager";
@@ -96,7 +99,7 @@ interface StemState {
   muted: boolean;
   /** Detached stems stay visible but are excluded from play + mix export. */
   detached: boolean;
-  rendered: Float32Array | null;
+  rendered: Float32Array | Int16Array | null;
   /** Cache key for `rendered`: effective semitones (own + transpose) @ tempo. */
   renderedKey?: string;
 }
@@ -151,8 +154,8 @@ export class App {
   private nativeApp = isNativeApp();
   private words = platformWords(this.nativeApp);
   // Waveform peaks: stem PCM -> peaks (in-memory); original also OPFS.
-  private peaksCache = new WeakMap<Float32Array, Float32Array>();
-  private peaksPending = new WeakSet<Float32Array>();
+  private peaksCache = new WeakMap<Float32Array | Int16Array, Float32Array>();
+  private peaksPending = new WeakSet<Float32Array | Int16Array>();
   private waveformRaf: number | null = null;
   private waveformRafAt = 0;
   /** Waveform roots of the current render (cached; no per-tick query). */
@@ -256,6 +259,8 @@ export class App {
   private etaEstimator = new SegmentEtaEstimator();
   private perfConfig: PerfConfig = DEFAULT_PERF_CONFIG;
   private checkpoint: CheckpointMeta | null = loadCheckpointMeta();
+  /** Orphaned native job (app killed mid-separation), offered in Studio. */
+  private orphanNativeJob: NativeJobRecord | null = null;
   /** Companion discovery result (null = still searching). */
   private companionProbe: (CompanionProbe & { url?: string }) | null = null;
   private companionSearching = false;
@@ -399,13 +404,13 @@ export class App {
     }
     if (this.player.mode === "stems" && this.player.state === "playing" &&
         isAudible(state, this.stems.some((x) => x.solo))) {
-      const durationSec = state.stem.pcm.length / 2 / state.stem.sampleRate;
+      const durationSec = stemDurationSec(state.stem);
       const window = planPreviewWindow(this.player.positionSec(), durationSec);
       const cacheKey = PreviewCache.key(state.stem.name, effective, this.tempo, window.startSec);
       let hit = this.previewCache.get(cacheKey);
       if (!hit) {
         const started = performance.now();
-        const pcm = renderPreviewWindow(state.stem.pcm, state.stem.sampleRate, effective, this.tempo, window);
+        const pcm = renderPreviewWindow(state.stem.pcm16, state.stem.sampleRate, effective, this.tempo, window);
         hit = { pcm, window };
         this.previewCache.set(cacheKey, hit);
         this.addLog("app", `pitch preview ${state.stem.name} ${effective}st window ` +
@@ -424,7 +429,7 @@ export class App {
     this.scheduleFullPitchRender(state);
   }
 
-  private stemTrack(state: StemState, pcm: Float32Array): PlayerTrack {
+  private stemTrack(state: StemState, pcm: Float32Array | Int16Array): PlayerTrack {
     return {
       id: state.stem.name, pcm, sampleRate: state.stem.sampleRate,
       gain: state.gain, pan: state.pan, eq: state.eq,
@@ -439,7 +444,7 @@ export class App {
     if (state.rendered && state.renderedKey === key) return;
     this.pitchRenderClient ??= new PitchRenderClient();
     const client = this.pitchRenderClient;
-    void client.render(state.stem.name, state.stem.pcm, effective, this.tempo)
+    void client.render(state.stem.name, stemFloat(state.stem), effective, this.tempo)
       .then((pcm) => {
         if (!pcm) return; // superseded by a newer pitch, or worker failed
         if (!this.stems.includes(state)) return;
@@ -516,9 +521,12 @@ export class App {
 
   private stemMixPcm(): Float32Array | null {
     if (!this.stems.length) return null;
-    const mix = new Float32Array(this.stems[0].stem.pcm.length);
+    const mix = new Float32Array(this.stems[0].stem.pcm16.length);
+    const scale = 1 / (32768 * this.stems.length);
     for (const state of this.stems) {
-      for (let i = 0; i < mix.length; i++) mix[i] += state.stem.pcm[i] / this.stems.length;
+      const pcm16 = state.stem.pcm16;
+      const n = Math.min(mix.length, pcm16.length);
+      for (let i = 0; i < n; i++) mix[i] += pcm16[i] * scale;
     }
     return mix;
   }
@@ -587,7 +595,7 @@ export class App {
 
   /** Accept a finished separation as A (default) or as the B set (#13). */
   private acceptStems(
-    stems: { name: string; pcm: Float32Array; sampleRate: number }[],
+    stems: Stem[],
     model: { id: string; name: string },
     asB: boolean,
   ): void {
@@ -617,7 +625,7 @@ export class App {
    * re-render swaps the placeholder for the real waveform). Original
    * song peaks round-trip through the OPFS cache keyed by song id.
    */
-  private ensurePeaks(pcm: Float32Array, songId?: string | null): Float32Array | null {
+  private ensurePeaks(pcm: Float32Array | Int16Array, songId?: string | null): Float32Array | null {
     const cached = this.peaksCache.get(pcm);
     if (cached) return cached;
     if (!this.peaksPending.has(pcm)) {
@@ -687,6 +695,7 @@ export class App {
     // APK self-update offer: once per launch, non-blocking, silent on
     // network failure. The PWA updates via the service-worker banner.
     if (this.nativeApp) void this.checkForUpdate(false);
+    if (this.nativeApp) void this.checkOrphanNativeJobs();
   }
 
   /**
@@ -727,6 +736,74 @@ export class App {
     } finally {
       this.updateChecking = false;
       if (manual) this.render();
+    }
+  }
+
+  /**
+   * v0.7.34: a native separation interrupted by an app kill leaves its
+   * staged song + job record on disk. Offer resume/restart in Studio
+   * (segments restart; finished stems read back directly).
+   */
+  private async checkOrphanNativeJobs(): Promise<void> {
+    const plugin = nativePlugin();
+    if (!plugin) return;
+    try {
+      const jobs = await listOrphanNativeJobs(plugin);
+      if (!jobs.length) return;
+      this.orphanNativeJob = jobs[0];
+      const job = jobs[0];
+      this.addLog("separation",
+        `orphan native job ${job.jobId} state=${job.state} model=${job.modelId} ` +
+        `segment ${job.segmentIndex}/${job.segmentCount} resumable=${nativeJobResumable(job)}`);
+      if (!this.checkpoint) {
+        this.status = `Interrupted native separation found: "${job.songTitle || "song"}" ` +
+          `with ${job.modelName || job.modelId}. Resume or discard it in Studio.`;
+      }
+      this.render();
+    } catch (err) {
+      this.addLog("separation",
+        `orphan native job check failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private async resumeOrphanNativeJob(): Promise<void> {
+    const job = this.orphanNativeJob;
+    const plugin = nativePlugin();
+    if (!job || !plugin || this.separating) return;
+    this.separating = true;
+    this.abort = new AbortController();
+    this.progress = { label: `Resuming native separation — "${job.songTitle || "song"}" ` +
+      `with ${job.modelName || job.modelId} (segments restart)…`,
+      fraction: 0, segmentIndex: 0, segmentCount: job.segmentCount };
+    this.render();
+    try {
+      const { stems, meta } = await resumeNativeJob(plugin, job,
+        (fraction, detail) => {
+          this.progress.fraction = fraction;
+          if (detail) {
+            this.progress.segmentIndex = detail.segmentIndex;
+            this.progress.segmentCount = detail.segmentCount;
+          }
+          this.renderStatus();
+        }, this.abort.signal);
+      this.orphanNativeJob = null;
+      this.acceptStems(stems,
+        { id: job.modelId, name: job.modelName || job.modelId }, false);
+      this.stemsModel = { id: job.modelId, name: job.modelName || job.modelId };
+      void this.player.setMode("stems");
+      this.status = `Resumed separation ready: ${stems.map((s) => stemLabel(s.name)).join(", ")} ` +
+        `(${meta.provider}, ${meta.threads} threads, ${meta.segmentMsMedian}ms/segment).`;
+      this.addLog("separation",
+        `orphan native job resumed ${job.jobId} provider=${meta.provider} segmentMsMedian=${meta.segmentMsMedian}`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.status = message.includes("cancelled")
+        ? "Resume cancelled — the interrupted job is still saved; resume or discard it in Studio."
+        : `Resume failed: ${message} The job record is kept — retry or discard it in Studio.`;
+      this.addLog("errors", `orphan native resume failed: ${message}`);
+    } finally {
+      this.separating = false;
+      this.render();
     }
   }
 
@@ -1203,6 +1280,33 @@ export class App {
       banner.append(resume, discard);
       section.append(banner);
     }
+    if (this.orphanNativeJob && !this.separating) {
+      const job = this.orphanNativeJob;
+      const resumable = nativeJobResumable(job);
+      const banner = el("div", "row");
+      banner.append(el("span", "meta", job.state === "done"
+        ? `Finished native separation waiting: "${job.songTitle || "song"}" · ${job.modelName || job.modelId} — stems are ready to load.`
+        : resumable
+          ? `Interrupted native separation: "${job.songTitle || "song"}" · ${job.modelName || job.modelId}` +
+            (job.segmentCount ? ` · was at segment ${job.segmentIndex}/${job.segmentCount}` : "") +
+            ` — resume restarts segments from the staged song (model already downloaded).`
+          : `Interrupted native separation: "${job.songTitle || "song"}" was still copying into the app — it cannot resume; discard and separate again.`));
+      if (resumable) {
+        const resume = el("button", "primary",
+          job.state === "done" ? "Load finished stems" : "Resume separation");
+        resume.onclick = () => void this.resumeOrphanNativeJob();
+        banner.append(resume);
+      }
+      const discard = el("button", "", "Discard");
+      discard.onclick = async () => {
+        await nativePlugin()?.cleanup({ jobId: job.jobId }).catch(() => undefined);
+        this.orphanNativeJob = null;
+        this.status = "Interrupted native separation discarded.";
+        this.render();
+      };
+      banner.append(discard);
+      section.append(banner);
+    }
     const row = el("div", "row");
     row.append(separate, cancel);
     if (!this.source) row.append(el("span", "meta", "Select or upload a song first."));
@@ -1314,7 +1418,7 @@ export class App {
         const stems = [];
         for (const sb of stemBlobs) {
           const decoded = await decodeAudioFile(sb.wav, sb.name, "companion");
-          stems.push({ name: sb.name, pcm: decoded.pcm, sampleRate: decoded.sampleRate });
+          stems.push(makeStem(sb.name, decoded.pcm, decoded.sampleRate));
         }
         this.acceptStems(stems, { id: model.id, name: model.name }, !!opts.asB);
         if (opts.asB) void this.player.setMode("stems");
@@ -1474,7 +1578,7 @@ export class App {
           }
         }
       }, this.abort.signal, {
-        heaviness: runHeaviness, perf, resumeSegments,
+        heaviness: runHeaviness, perf, resumeSegments, songTitle: source.title,
         onPhase: (phase) => {
           this.progress.label = fallbackNote + (phase === "loading"
             ? `Loading ${model.name}${transportNote}…`
@@ -2089,14 +2193,14 @@ export class App {
       };
       const exportStem = el("button", "", `Export ${this.settings.exportFormat.toUpperCase()}`);
       exportStem.onclick = () => void this.exportPcm(
-        applyMixOffline(this.renderStem(state), this.stemMix(state), state.gain, state.stem.sampleRate),
+        applyMixOffline(this.renderStemFloat(state), this.stemMix(state), state.gain, state.stem.sampleRate),
         state.stem.sampleRate,
         `${state.stem.name}${state.semitones ? `_${state.semitones}st` : ""}`);
       if (state.detached) row.classList.add("detached");
       const shareStem = el("button", "", "Share");
       shareStem.title = "Share this stem as WAV (download if sharing is unavailable)";
       shareStem.onclick = () => void this.sharePcm(
-        applyMixOffline(this.renderStem(state), this.stemMix(state), state.gain, state.stem.sampleRate),
+        applyMixOffline(this.renderStemFloat(state), this.stemMix(state), state.gain, state.stem.sampleRate),
         state.stem.sampleRate,
         `${safeFileName(this.source?.title ?? "song")} - ${state.stem.name}`);
       row.append(el("label", "", "pitch"), pitch, pitchLabel, el("label", "", "gain"), gain, mute, solo, detach, reset, exportStem, shareStem);
@@ -2132,8 +2236,8 @@ export class App {
       // Per-stem waveform (unshifted PCM: pitch keeps envelope timing);
       // tap seeks, playhead/region stay synced with the player.
       row.append(createWaveform({
-        peaks: this.ensurePeaks(state.stem.pcm),
-        durationSec: state.stem.pcm.length / 2 / state.stem.sampleRate,
+        peaks: this.ensurePeaks(state.stem.pcm16),
+        durationSec: stemDurationSec(state.stem),
         mode: "tap",
         dimmed: !isAudible(state, this.stems.some((x) => x.solo)),
         label: `${state.stem.name} waveform — tap to seek`,
@@ -2162,7 +2266,7 @@ export class App {
       // Export includes gain + pan + EQ (offline DSP, same law as live).
       const mix = mixDown(
         audible.map((state) => ({
-          pcm: this.renderStem(state), mix: this.stemMix(state), gain: state.gain,
+          pcm: this.renderStemFloat(state), mix: this.stemMix(state), gain: state.gain,
         })),
         this.stems[0].stem.sampleRate,
       );
@@ -2199,7 +2303,7 @@ export class App {
       const audible = this.stems.filter((state) => isAudible(state, anySolo));
       const mix = mixDown(
         audible.map((state) => ({
-          pcm: this.renderStem(state), mix: this.stemMix(state), gain: state.gain,
+          pcm: this.renderStemFloat(state), mix: this.stemMix(state), gain: state.gain,
         })),
         this.stems[0].stem.sampleRate,
       );
@@ -2225,7 +2329,7 @@ export class App {
     const box = el("div", "project-save");
     const current = this.projects.find((x) => x.id === this.currentProjectId);
     const stemBytes = [...this.stems, ...this.stemsB]
-      .reduce((sum, st) => sum + st.stem.pcm.length * 2 + 44, 0);
+      .reduce((sum, st) => sum + st.stem.pcm16.length * 2 + 44, 0);
     box.append(el("h4", "", current ? `Project: ${current.name}` : "Save as project"));
     const row = el("div", "row");
     const name = el("input");
@@ -2267,14 +2371,14 @@ export class App {
         modelName: model?.name ?? existing?.modelName ?? "Unknown model",
         sampleRate,
         durationSec: this.source?.durationSec ??
-          this.stems[0].stem.pcm.length / 2 / sampleRate,
+          stemDurationSec(this.stems[0].stem),
         stems: this.stems.map((st) => ({
-          name: st.stem.name, pcm: st.stem.pcm, semitones: st.semitones,
+          name: st.stem.name, pcm16: st.stem.pcm16, semitones: st.semitones,
           gain: st.gain, muted: st.muted, detached: st.detached,
           pan: st.pan, eq: st.eq, solo: st.solo,
         })),
         bStems: this.stemsB.length ? this.stemsB.map((st) => ({
-          name: st.stem.name, pcm: st.stem.pcm, semitones: st.semitones,
+          name: st.stem.name, pcm16: st.stem.pcm16, semitones: st.semitones,
           gain: st.gain, muted: st.muted, detached: st.detached,
           pan: st.pan, eq: st.eq, solo: st.solo,
         })) : null,
@@ -2396,19 +2500,25 @@ export class App {
    * Stem PCM with its own pitch + global transpose, at the current
    * tempo (pitch preserved). Cached per (effective semitones, tempo).
    */
-  private renderStem(state: StemState): Float32Array {
+  private renderStem(state: StemState): Float32Array | Int16Array {
     const effective = state.semitones + this.transpose;
     const key = `${effective}@${this.tempo}`;
     if (!state.rendered || state.renderedKey !== key) {
-      let pcm = effective === 0 ? state.stem.pcm : pitchShiftStereo(state.stem.pcm, effective);
-      if (this.tempo !== 1) pcm = timeStretchStereo(pcm, this.tempo);
+      // Identity render shares Int16 storage (no copy at all); only
+      // pitch/tempo renders materialize float (LRU-capped below).
+      let pcm: Float32Array | Int16Array = effective === 0
+        ? state.stem.pcm16 : pitchShiftStereo(stemFloat(state.stem), effective);
+      if (this.tempo !== 1) {
+        pcm = timeStretchStereo(
+          pcm instanceof Int16Array ? pcm16ToFloat(pcm) : pcm, this.tempo);
+      }
       state.rendered = pcm;
       state.renderedKey = key;
-      // Memory cap: identity render shares the stem PCM (no copy);
-      // non-identity renders are full-song copies — keep at most 2,
+      // Memory cap: identity render shares Int16 stem storage;
+      // non-identity renders are full-song float copies — keep at most 2,
       // evict least-recently-rendered (recomputed on demand).
       this.renderedLru = this.renderedLru.filter((x) => x !== state);
-      if (pcm !== state.stem.pcm) {
+      if (pcm !== state.stem.pcm16) {
         this.renderedLru.push(state);
         while (this.renderedLru.length > 2) {
           const evicted = this.renderedLru.shift()!;
@@ -2418,6 +2528,12 @@ export class App {
       }
     }
     return state.rendered;
+  }
+
+  /** Float render for export DSP (materializes Int16 identity). */
+  private renderStemFloat(state: StemState): Float32Array {
+    const rendered = this.renderStem(state);
+    return rendered instanceof Int16Array ? pcm16ToFloat(rendered) : rendered;
   }
 
   // ---------- Player bar (seek / preview / phone music player) ----------
@@ -2791,9 +2907,9 @@ export class App {
               modelName: model.name,
               sampleRate: this.stems[0].stem.sampleRate,
               durationSec: this.source?.durationSec ??
-                this.stems[0].stem.pcm.length / 2 / this.stems[0].stem.sampleRate,
+                stemDurationSec(this.stems[0].stem),
               stems: this.stems.map((st) => ({
-                name: st.stem.name, pcm: st.stem.pcm, semitones: st.semitones,
+                name: st.stem.name, pcm16: st.stem.pcm16, semitones: st.semitones,
                 gain: st.gain, muted: st.muted, detached: st.detached,
                 pan: st.pan, eq: st.eq, solo: st.solo,
               })),
@@ -2972,14 +3088,14 @@ export class App {
       const audible = this.stems.filter((state) => isAudible(state, anySolo));
       const mix = mixDown(
         audible.map((state) => ({
-          pcm: this.renderStem(state), mix: this.stemMix(state), gain: state.gain,
+          pcm: this.renderStemFloat(state), mix: this.stemMix(state), gain: state.gain,
         })), sampleRate);
       const zip = await createZipBlob([
         { name: "mix.wav", data: encodeWav(mix, sampleRate) },
         ...this.stems.map((state) => ({
           name: `stems/${safeFileName(state.stem.name)}.wav`,
           data: encodeWav(
-            applyMixOffline(this.renderStem(state), this.stemMix(state), state.gain, sampleRate),
+            applyMixOffline(this.renderStemFloat(state), this.stemMix(state), state.gain, sampleRate),
             sampleRate),
         })),
         {
@@ -2990,7 +3106,7 @@ export class App {
             modelName: this.stemsModel?.name ?? "Unknown model",
             sampleRate,
             durationSec: this.source?.durationSec ??
-              this.stems[0].stem.pcm.length / 2 / sampleRate,
+              stemDurationSec(this.stems[0].stem),
             transpose: this.transpose, tempo: this.tempo,
             stems: this.stems.map((st) => ({
               name: st.stem.name, semitones: st.semitones, gain: st.gain,
@@ -3021,7 +3137,7 @@ export class App {
       const transpose = meta.musicTools?.transpose ?? 0;
       const render = (state: (typeof stems)[number]) => {
         const effective = state.semitones + transpose;
-        return effective === 0 ? state.stem.pcm : pitchShiftStereo(state.stem.pcm, effective);
+        return effective === 0 ? stemFloat(state.stem) : pitchShiftStereo(stemFloat(state.stem), effective);
       };
       const mix = mixDown(
         audible.map((state) => ({
@@ -3149,9 +3265,9 @@ export class App {
         let level = 0;
         for (const st of stems) {
           if (st.muted) continue;
-          const pcm = st.stem.pcm;
-          const idx = Math.floor((i / bars) * (pcm.length / 2)) * 2;
-          level += Math.abs(pcm[idx] ?? 0) * st.gain;
+          const pcm16 = st.stem.pcm16;
+          const idx = Math.floor((i / bars) * (pcm16.length / 2)) * 2;
+          level += Math.abs(pcm16[idx] ?? 0) / 32768 * st.gain;
         }
         const h = Math.min(1, level) * 120;
         const hue = 260 - (i / bars) * 80;

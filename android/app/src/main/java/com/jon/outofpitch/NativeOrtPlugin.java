@@ -15,6 +15,7 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -41,7 +42,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * foreground service (SeparationService, dataSync) shows progress +
  * Cancel in a notification, so separation survives screen-off /
  * background. Slice 2 adds native MDX (separateMdx, params from JS
- * catalog descriptors) beside Spleeter.
+ * catalog descriptors) beside Spleeter. Slice 3 adds SCNet.
+ *
+ * v0.7.34 job persistence: every job writes job.json in its job dir
+ * (meta, state staging/separating/done/failed, segment progress, the
+ * exact request JSON, result stem paths when done). If the app is
+ * killed mid-job the staged input.wav + record survive; listJobs
+ * surfaces orphans and resumeJob replays the request (segments
+ * restart — float accumulators are too large to checkpoint) or, when
+ * state is done, returns the finished stems directly. Normal
+ * completion/cancel still cleans the dir up from JS.
  */
 @CapacitorPlugin(name = "NativeOrt")
 public class NativeOrtPlugin extends Plugin {
@@ -57,6 +67,7 @@ public class NativeOrtPlugin extends Plugin {
         ret.put("nativeSpleeter", true);
         ret.put("nativeMdx", true);
         ret.put("nativeScnet", true);
+        ret.put("nativeResume", true);
         call.resolve(ret);
     }
 
@@ -73,9 +84,67 @@ public class NativeOrtPlugin extends Plugin {
             deleteRecursively(dir);
             if (!dir.mkdirs()) throw new Exception("cannot create job dir");
             new FileOutputStream(new File(dir, "input.wav")).close();
+            JSONObject record = new JSONObject();
+            String metaJson = call.getString("metaJson");
+            if (metaJson != null) {
+                JSONObject meta = new JSONObject(metaJson);
+                for (java.util.Iterator<String> it = meta.keys(); it.hasNext(); ) {
+                    String key = it.next();
+                    record.put(key, meta.get(key));
+                }
+            }
+            record.put("jobId", jobId);
+            record.put("state", "staging");
+            record.put("startedAt", System.currentTimeMillis());
+            record.put("segmentIndex", 0);
+            record.put("segmentCount", 0);
+            writeJobRecord(jobId, record);
             call.resolve(new JSObject());
         } catch (Exception e) {
             call.reject("stageBegin failed: " + e.getMessage());
+        }
+    }
+
+    private File jobRecordFile(String jobId) {
+        return new File(jobDir(jobId), "job.json");
+    }
+
+    private JSONObject readJobRecord(String jobId) {
+        try {
+            File file = jobRecordFile(jobId);
+            if (!file.exists()) return null;
+            byte[] bytes = java.nio.file.Files.readAllBytes(file.toPath());
+            return new JSONObject(new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Merge fields into job.json (tmp + rename; best-effort). */
+    private synchronized void updateJobRecord(String jobId, JSONObject fields) {
+        try {
+            JSONObject record = readJobRecord(jobId);
+            if (record == null) record = new JSONObject().put("jobId", jobId);
+            for (java.util.Iterator<String> it = fields.keys(); it.hasNext(); ) {
+                String key = it.next();
+                record.put(key, fields.get(key));
+            }
+            writeJobRecord(jobId, record);
+        } catch (Exception ignored) {
+            // Persistence is a resume aid, never a reason to fail a job.
+        }
+    }
+
+    private void writeJobRecord(String jobId, JSONObject record) throws Exception {
+        File tmp = new File(jobDir(jobId), "job.json.tmp");
+        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+            fos.write(record.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        File target = jobRecordFile(jobId);
+        if (!tmp.renameTo(target)) {
+            // Some filesystems refuse rename-over; fall back to replace.
+            target.delete();
+            if (!tmp.renameTo(target)) throw new Exception("cannot write job record");
         }
     }
 
@@ -95,12 +164,173 @@ public class NativeOrtPlugin extends Plugin {
 
     @PluginMethod
     public void separateSpleeter(PluginCall call) {
+        startFromCall(call, "spleeter");
+    }
+
+    @PluginMethod
+    public void separateMdx(PluginCall call) {
+        startFromCall(call, "mdx");
+    }
+
+    @PluginMethod
+    public void separateScnet(PluginCall call) {
+        startFromCall(call, "scnet");
+    }
+
+    /** Orphaned jobs (app killed mid-job): records not currently running. */
+    @PluginMethod
+    public void listJobs(PluginCall call) {
+        JSArray out = new JSArray();
+        File root = new File(getContext().getFilesDir(), "native-jobs");
+        File[] dirs = root.listFiles();
+        if (dirs != null) {
+            for (File dir : dirs) {
+                if (!dir.isDirectory() || jobs.containsKey(dir.getName())) continue;
+                JSONObject record = readJobRecord(dir.getName());
+                if (record == null) continue;
+                try {
+                    JSObject job = new JSObject(record.toString());
+                    File input = new File(dir, "input.wav");
+                    job.put("inputBytes", input.exists() ? input.length() : 0);
+                    out.put(job);
+                } catch (Exception ignored) {
+                    // Unreadable record: skip it rather than fail the list.
+                }
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("jobs", out);
+        call.resolve(ret);
+    }
+
+    /**
+     * Resume an orphaned job. State done -> stored result (stems still
+     * on disk). Otherwise replay the persisted request against the
+     * staged input.wav; segments restart (no segment checkpoints).
+     */
+    @PluginMethod
+    public void resumeJob(PluginCall call) {
         String jobId = call.getString("jobId");
-        JSArray stems = call.getArray("stems");
-        if (jobId == null || stems == null) { call.reject("jobId/stems required"); return; }
-        int threads = Math.max(1, Math.min(6, call.getInt("threads", 4)));
-        double overlapFraction = call.getDouble("overlapFraction", 1.0);
-        runJob(call, jobId, threads, "Separating (native)", cancelled -> {
+        if (jobId == null) { call.reject("jobId required"); return; }
+        JSONObject record = readJobRecord(jobId);
+        if (record == null) {
+            call.reject("That interrupted separation is no longer on this device.");
+            return;
+        }
+        try {
+            if ("done".equals(record.optString("state")) && record.has("result")) {
+                JSONObject result = record.getJSONObject("result");
+                JSONArray stems = result.getJSONArray("stems");
+                for (int i = 0; i < stems.length(); i++) {
+                    File stem = new File(stems.getJSONObject(i).getString("path"));
+                    if (!stem.exists()) throw new Exception("finished stems are missing");
+                }
+                call.resolve(new JSObject(result.toString()));
+                return;
+            }
+            JSONObject request = record.optJSONObject("request");
+            if (request == null) {
+                call.reject("That separation was interrupted before it started — " +
+                        "discard it and separate again.");
+                return;
+            }
+            int threads = Math.max(1, Math.min(6, request.optInt("threads", 4)));
+            updateJobRecord(jobId, new JSONObject()
+                    .put("state", "separating")
+                    .put("segmentIndex", 0));
+            runJob(call, jobId, threads, "Separating (native)",
+                    bodyFor(jobId, request));
+        } catch (Exception e) {
+            call.reject("resume failed: " + e.getMessage());
+        }
+    }
+
+    private void startFromCall(PluginCall call, String engine) {
+        String jobId = call.getString("jobId");
+        if (jobId == null) { call.reject("jobId required"); return; }
+        try {
+            String requestJson = call.getString("requestJson");
+            JSONObject request = requestJson != null
+                    ? new JSONObject(requestJson)
+                    : requestFromCall(call, engine);
+            int threads = Math.max(1, Math.min(6, request.optInt("threads", 4)));
+            updateJobRecord(jobId, new JSONObject()
+                    .put("state", "separating")
+                    .put("engine", engine)
+                    .put("request", request));
+            runJob(call, jobId, threads, "Separating (native)",
+                    bodyFor(jobId, request));
+        } catch (Exception e) {
+            call.reject("separate failed: " + e.getMessage());
+        }
+    }
+
+    /** Older JS without requestJson: rebuild the request from the call. */
+    private JSONObject requestFromCall(PluginCall call, String engine) throws Exception {
+        JSONObject request = new JSONObject();
+        request.put("engine", engine);
+        request.put("threads", call.getInt("threads", 4));
+        if ("spleeter".equals(engine)) {
+            JSArray stems = call.getArray("stems");
+            if (stems == null) throw new Exception("stems required");
+            request.put("stems", new JSONArray(stems.toString()));
+            request.put("overlapFraction", call.getDouble("overlapFraction", 1.0));
+        } else if ("mdx".equals(engine)) {
+            JSObject model = call.getObject("model");
+            JSObject params = call.getObject("params");
+            if (model == null || params == null) throw new Exception("model/params required");
+            request.put("model", new JSONObject(model.toString()));
+            request.put("params", new JSONObject(params.toString()));
+            request.put("overlapFraction", call.getDouble("overlapFraction", 1.0));
+        } else {
+            JSObject model = call.getObject("model");
+            if (model == null) throw new Exception("model required");
+            request.put("model", new JSONObject(model.toString()));
+            request.put("stepFraction", call.getDouble("stepFraction", 0.25));
+        }
+        return request;
+    }
+
+    private JobBody bodyFor(String jobId, JSONObject request) {
+        String engine = request.optString("engine", "spleeter");
+        int threads = Math.max(1, Math.min(6, request.optInt("threads", 4)));
+        return cancelled -> {
+            File dir = jobDir(jobId);
+            File input = new File(dir, "input.wav");
+            if (!input.exists() || input.length() == 0) {
+                throw new Exception("staged song is missing — separate again");
+            }
+            if ("mdx".equals(engine)) {
+                JSONObject model = request.getJSONObject("model");
+                JSONObject paramsObj = request.getJSONObject("params");
+                NativeMdx.Params params = new NativeMdx.Params();
+                params.nFft = paramsObj.optInt("nFft", 7680);
+                params.dimF = paramsObj.optInt("dimF", 3072);
+                params.dimT = paramsObj.optInt("dimT", 256);
+                params.compensate = paramsObj.optDouble("compensate", 1.021);
+                params.primaryStem = paramsObj.optString("primaryStem", "vocals");
+                params.residualStem = paramsObj.optString("residualStem", "accompaniment");
+                File modelFile = ensureModelFile(
+                        model.getString("modelId"), model.getString("file"),
+                        model.getString("url"), model.optString("sha256", ""),
+                        model.optLong("sizeBytes", 0), cancelled);
+                return new NativeMdx(params).separate(
+                        input, modelFile, new File(dir, "stems"), threads,
+                        request.optDouble("overlapFraction", 1.0), cancelled,
+                        progressListener(jobId));
+            }
+            if ("scnet".equals(engine)) {
+                JSONObject model = request.getJSONObject("model");
+                File modelFile = ensureModelFile(
+                        model.getString("modelId"), model.getString("file"),
+                        model.getString("url"), model.optString("sha256", ""),
+                        model.optLong("sizeBytes", 0), cancelled);
+                return new NativeScnet().separate(
+                        input, modelFile, new File(dir, "stems"), threads,
+                        request.optDouble("stepFraction", 0.25), cancelled,
+                        progressListener(jobId));
+            }
+            JSONArray stems = request.getJSONArray("stems");
             List<File> modelFiles = new ArrayList<>();
             List<String> stemNames = new ArrayList<>();
             for (int i = 0; i < stems.length(); i++) {
@@ -108,72 +338,14 @@ public class NativeOrtPlugin extends Plugin {
                 stemNames.add(stem.getString("name"));
                 modelFiles.add(ensureModelFile(
                         stem.getString("modelId"), stem.getString("file"),
-                        stem.getString("url"),
-                        stem.optString("sha256", ""),
+                        stem.getString("url"), stem.optString("sha256", ""),
                         stem.optLong("sizeBytes", 0), cancelled));
             }
-            File dir = jobDir(jobId);
             return new NativeSpleeter().separate(
-                    new File(dir, "input.wav"), modelFiles, stemNames,
-                    new File(dir, "stems"), threads, overlapFraction, cancelled,
-                    progressListener(jobId));
-        });
-    }
-
-    @PluginMethod
-    public void separateMdx(PluginCall call) {
-        String jobId = call.getString("jobId");
-        JSObject model = call.getObject("model");
-        JSObject paramsObj = call.getObject("params");
-        if (jobId == null || model == null || paramsObj == null) {
-            call.reject("jobId/model/params required");
-            return;
-        }
-        int threads = Math.max(1, Math.min(6, call.getInt("threads", 4)));
-        double overlapFraction = call.getDouble("overlapFraction", 1.0);
-        NativeMdx.Params params = new NativeMdx.Params();
-        params.nFft = paramsObj.optInt("nFft", 7680);
-        params.dimF = paramsObj.optInt("dimF", 3072);
-        params.dimT = paramsObj.optInt("dimT", 256);
-        params.compensate = paramsObj.optDouble("compensate", 1.021);
-        params.primaryStem = paramsObj.optString("primaryStem", "vocals");
-        params.residualStem = paramsObj.optString("residualStem", "accompaniment");
-        runJob(call, jobId, threads, "Separating (native)", cancelled -> {
-            File modelFile = ensureModelFile(
-                    model.getString("modelId"), model.getString("file"),
-                    model.getString("url"),
-                    model.optString("sha256", ""),
-                    model.optLong("sizeBytes", 0), cancelled);
-            File dir = jobDir(jobId);
-            return new NativeMdx(params).separate(
-                    new File(dir, "input.wav"), modelFile,
-                    new File(dir, "stems"), threads, overlapFraction, cancelled,
-                    progressListener(jobId));
-        });
-    }
-
-    @PluginMethod
-    public void separateScnet(PluginCall call) {
-        String jobId = call.getString("jobId");
-        JSObject model = call.getObject("model");
-        if (jobId == null || model == null) {
-            call.reject("jobId/model required");
-            return;
-        }
-        int threads = Math.max(1, Math.min(6, call.getInt("threads", 4)));
-        double stepFraction = call.getDouble("stepFraction", 0.25);
-        runJob(call, jobId, threads, "Separating (native)", cancelled -> {
-            File modelFile = ensureModelFile(
-                    model.getString("modelId"), model.getString("file"),
-                    model.getString("url"),
-                    model.optString("sha256", ""),
-                    model.optLong("sizeBytes", 0), cancelled);
-            File dir = jobDir(jobId);
-            return new NativeScnet().separate(
-                    new File(dir, "input.wav"), modelFile,
-                    new File(dir, "stems"), threads, stepFraction, cancelled,
-                    progressListener(jobId));
-        });
+                    input, modelFiles, stemNames, new File(dir, "stems"),
+                    threads, request.optDouble("overlapFraction", 1.0),
+                    cancelled, progressListener(jobId));
+        };
     }
 
     private interface JobBody {
@@ -190,6 +362,13 @@ public class NativeOrtPlugin extends Plugin {
             notifyListeners("nativeProgress", event);
             SeparationService.update(fraction,
                     "Segment " + segmentIndex + " of " + segmentCount);
+            try {
+                updateJobRecord(jobId, new JSONObject()
+                        .put("segmentIndex", segmentIndex)
+                        .put("segmentCount", segmentCount));
+            } catch (Exception ignored) {
+                // Resume aid only.
+            }
         };
     }
 
@@ -221,9 +400,25 @@ public class NativeOrtPlugin extends Plugin {
                 ret.put("provider", result.provider);
                 ret.put("threads", threads);
                 ret.put("segmentMsMedian", result.segmentMsMedian);
+                try {
+                    updateJobRecord(jobId, new JSONObject()
+                            .put("state", "done")
+                            .put("result", new JSONObject(ret.toString())));
+                } catch (Exception ignored) {
+                    // Resume aid only.
+                }
                 call.resolve(ret);
             } catch (Exception e) {
-                call.reject(e.getMessage() != null ? e.getMessage() : "native separation failed");
+                String message = e.getMessage() != null
+                        ? e.getMessage() : "native separation failed";
+                try {
+                    updateJobRecord(jobId, new JSONObject()
+                            .put("state", "failed")
+                            .put("error", message));
+                } catch (Exception ignored) {
+                    // Resume aid only.
+                }
+                call.reject(message);
             } finally {
                 jobs.remove(jobId);
                 SeparationService.stop(getContext());

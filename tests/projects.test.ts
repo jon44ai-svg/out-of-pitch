@@ -1,3 +1,4 @@
+import { floatToPcm16 } from "../src/audio/pcm16";
 import { describe, expect, it } from "vitest";
 import {
   MemoryProjectBackend, ProjectStore, decodeWavPcm, parseProjectIndex,
@@ -7,6 +8,7 @@ import {
 import { encodeWav } from "../src/audio/audio";
 
 const pcm = (values: number[]) => new Float32Array(values);
+const pcm16 = (values: number[]) => floatToPcm16(pcm(values));
 
 function saveInput(over: Partial<ProjectSaveInput> = {}): ProjectSaveInput {
   return {
@@ -18,8 +20,8 @@ function saveInput(over: Partial<ProjectSaveInput> = {}): ProjectSaveInput {
     sampleRate: 44100,
     durationSec: 2,
     stems: [
-      { name: "vocals", pcm: pcm([0.5, -0.5, 0.25, -0.25]), semitones: 2, gain: 1.5, muted: false, detached: false },
-      { name: "accompaniment", pcm: pcm([0.1, 0.2, -0.1, -0.2]), semitones: 0, gain: 0.8, muted: true, detached: true },
+      { name: "vocals", pcm16: pcm16([0.5, -0.5, 0.25, -0.25]), semitones: 2, gain: 1.5, muted: false, detached: false },
+      { name: "accompaniment", pcm16: pcm16([0.1, 0.2, -0.1, -0.2]), semitones: 0, gain: 0.8, muted: true, detached: true },
     ],
     loopRegion: { startSec: 0.5, endSec: 1.5, on: true },
     appVersion: "0.7.18",
@@ -41,10 +43,10 @@ describe("project WAV stem encoding", () => {
     const original = pcm([0, 1, -1, 0.123456, -0.987, 0.5]);
     const wav = encodeWav(original, 44100);
     return wav.arrayBuffer().then((bytes) => {
-      const { pcm: decoded, sampleRate } = decodeWavPcm(bytes);
+      const { pcm16: decoded, sampleRate } = decodeWavPcm(bytes);
       expect(sampleRate).toBe(44100);
       expect(decoded.length).toBe(original.length);
-      decoded.forEach((v, i) => expect(Math.abs(v - original[i])).toBeLessThan(1 / 32767));
+      decoded.forEach((v, i) => expect(Math.abs(v / 32768 - original[i])).toBeLessThan(2 / 32767));
     });
   });
 
@@ -97,7 +99,7 @@ describe("ProjectStore save/list/load/delete (in-memory backend)", () => {
     expect(stems.map((s) => s.stem.name)).toEqual(["vocals", "accompaniment"]);
     expect(stems[0]).toMatchObject({ semitones: 2, gain: 1.5, muted: false, detached: false, rendered: null });
     expect(stems[1]).toMatchObject({ semitones: 0, gain: 0.8, muted: true, detached: true });
-    expect(Math.abs(stems[0].stem.pcm[0] - 0.5)).toBeLessThan(1 / 32767);
+    expect(Math.abs(stems[0].stem.pcm16[0] / 32768 - 0.5)).toBeLessThan(2 / 32767);
   });
 
   it("saving again with the same id updates in place, keeping createdAt", async () => {
@@ -105,7 +107,7 @@ describe("ProjectStore save/list/load/delete (in-memory backend)", () => {
     const first = await store.save(saveInput());
     const second = await store.save(saveInput({
       id: first.id, name: "Renamed", now: 1_700_000_100_000,
-      stems: [{ name: "vocals", pcm: pcm([0.9, 0.9]), semitones: -3, gain: 1, muted: false, detached: false }],
+      stems: [{ name: "vocals", pcm16: pcm16([0.9, 0.9]), semitones: -3, gain: 1, muted: false, detached: false }],
     }));
     expect(second.id).toBe(first.id);
     expect(second.createdAt).toBe(first.createdAt);
@@ -155,9 +157,9 @@ describe("restoreStemStates", () => {
         { name: "vocals", file: "stem-0.wav", frames: 1, semitones: 4, gain: 2, muted: false, detached: false },
       ],
     } as ProjectMeta;
-    const restored = restoreStemStates(meta, [{ name: "vocals", pcm: pcm([0.1, 0.2]), sampleRate: 44100 }]);
+    const restored = restoreStemStates(meta, [{ name: "vocals", pcm16: pcm16([0.1, 0.2]), sampleRate: 44100 }]);
     expect(restored[0]).toMatchObject({ semitones: 4, gain: 2, rendered: null });
-    expect(restored[0].stem.pcm).toEqual(pcm([0.1, 0.2]));
+    expect(restored[0].stem.pcm16).toEqual(pcm16([0.1, 0.2]));
     expect(() => restoreStemStates(meta, [])).toThrow(/"vocals" is missing/);
   });
 });

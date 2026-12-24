@@ -1,3 +1,4 @@
+import { floatToPcm16 } from "../src/audio/pcm16";
 // v0.7.25 roadmap #9 real-time pitch preview + #12 solo/pan/EQ.
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -280,7 +281,7 @@ describe("project persistence (#12)", () => {
       name: "P", songId: null, songTitle: "S", modelId: "m", modelName: "M",
       sampleRate: SR, durationSec: 1, loopRegion: null, appVersion: "0.7.25",
       stems: [{
-        name: "vocals", pcm: sine(440, 1), semitones: 2, gain: 0.8,
+        name: "vocals", pcm16: floatToPcm16(sine(440, 1)), semitones: 2, gain: 0.8,
         muted: false, detached: false, pan: -0.5,
         eq: { low: 3, mid: -2, high: 6 }, solo: true,
       }],
@@ -294,7 +295,7 @@ describe("project persistence (#12)", () => {
       ...meta,
       stems: meta.stems.map(({ pan: _p, eq: _e, solo: _s, ...rest }) => rest),
     } as ProjectMeta;
-    const restored = restoreStemStates(oldMeta, [{ name: "vocals", pcm: sine(440, 1), sampleRate: SR }]);
+    const restored = restoreStemStates(oldMeta, [{ name: "vocals", pcm16: floatToPcm16(sine(440, 1)), sampleRate: SR }]);
     expect(restored[0].pan).toBe(0);
     expect(restored[0].eq).toEqual({ low: 0, mid: 0, high: 0 });
     expect(restored[0].solo).toBe(false);

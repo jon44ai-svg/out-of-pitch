@@ -106,8 +106,12 @@ export function sizeLabel(bytes: number): string {
 
 export interface Stem {
   name: string;
-  /** Interleaved stereo float PCM in [-1, 1]. */
-  pcm: Float32Array;
+  /**
+   * Interleaved stereo Int16 PCM — canonical long-lived storage
+   * (half the RAM of Float32; see src/audio/pcm16.ts). Materialize
+   * float only transiently at playback/DSP/export boundaries.
+   */
+  pcm16: Int16Array;
   sampleRate: number;
 }
 

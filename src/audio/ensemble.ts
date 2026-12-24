@@ -1,4 +1,5 @@
 import type { Stem } from "../types";
+import { makeStem16 } from "./pcm16";
 
 /**
  * Roadmap #13 A/B ensemble: average matching stems from two separations
@@ -27,6 +28,20 @@ export function alignmentGain(a: Float32Array, b: Float32Array): number {
   return Math.min(4, Math.max(0.25, ra / rb));
 }
 
+/** Int16-domain alignment gain (scale cancels; same clamp). */
+export function alignmentGain16(a: Int16Array, b: Int16Array): number {
+  const rms16 = (pcm: Int16Array): number => {
+    if (!pcm.length) return 0;
+    let sum = 0;
+    for (let i = 0; i < pcm.length; i++) sum += pcm[i] * pcm[i];
+    return Math.sqrt(sum / pcm.length);
+  };
+  const ra = rms16(a);
+  const rb = rms16(b);
+  if (ra === 0 || rb === 0) return 1;
+  return Math.min(4, Math.max(0.25, ra / rb));
+}
+
 export interface EnsembleResult {
   stems: Stem[];
   /** Stem names averaged from both models. */
@@ -48,15 +63,16 @@ export function ensembleStems(a: Stem[], b: Stem[]): EnsembleResult {
       return stemA;
     }
     averaged.push(stemA.name);
-    const gain = alignmentGain(stemA.pcm, stemB.pcm);
-    const length = Math.min(stemA.pcm.length, stemB.pcm.length);
-    const pcm = new Float32Array(stemA.pcm.length);
+    const gain = alignmentGain16(stemA.pcm16, stemB.pcm16);
+    const length = Math.min(stemA.pcm16.length, stemB.pcm16.length);
+    const pcm16 = new Int16Array(stemA.pcm16.length);
     for (let i = 0; i < length; i++) {
-      pcm[i] = (stemA.pcm[i] + stemB.pcm[i] * gain) / 2;
+      const v = Math.round((stemA.pcm16[i] + stemB.pcm16[i] * gain) / 2);
+      pcm16[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
     }
     // Tail beyond B's length (models pad differently): keep A as-is.
-    for (let i = length; i < pcm.length; i++) pcm[i] = stemA.pcm[i];
-    return { name: stemA.name, pcm, sampleRate: stemA.sampleRate };
+    for (let i = length; i < pcm16.length; i++) pcm16[i] = stemA.pcm16[i];
+    return makeStem16(stemA.name, pcm16, stemA.sampleRate);
   });
   const aNames = new Set(a.map((s) => s.name));
   const onlyB = b.filter((s) => !aNames.has(s.name)).map((s) => s.name);

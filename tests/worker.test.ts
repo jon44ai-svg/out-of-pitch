@@ -1,3 +1,4 @@
+import { floatToPcm16 } from "../src/audio/pcm16";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AudioModel } from "../src/types";
 import type { ModelStore } from "../src/storage/modelStore";
@@ -8,7 +9,7 @@ vi.mock("../src/engines/registry", () => ({
   ENGINE_FACTORIES: {
     spleeter: async () => ({
       modelId: "m1",
-      separate: async (pcm: Float32Array) => [{ name: "vocals", pcm, sampleRate: 44100 }],
+      separate: async (pcm: Float32Array) => [{ name: "vocals", pcm16: floatToPcm16(pcm), sampleRate: 44100 }],
       dispose: async () => undefined,
     }),
   },
@@ -105,7 +106,7 @@ describe("worker separation client", () => {
       setTimeout(() => {
         w.emit({
           type: "done", jobId: req.jobId,
-          stems: [{ name: "vocals", pcm: pcm([0.25, -0.25]).buffer as ArrayBuffer, sampleRate: 44100 }],
+          stems: [{ name: "vocals", pcm: floatToPcm16(pcm([0.25, -0.25])).buffer as ArrayBuffer, sampleRate: 44100 }],
         });
       });
     };
@@ -128,7 +129,7 @@ describe("worker separation client", () => {
     expect(checkpoints).toEqual([0]);
     expect(fake.sent.some((s) => s.msg.type === "checkpoint-ack")).toBe(true);
     expect(stems[0].name).toBe("vocals");
-    expect([...stems[0].pcm]).toEqual([0.25, -0.25]);
+    expect([...stems[0].pcm16]).toEqual([...floatToPcm16(pcm([0.25, -0.25]))]);
     // Main-thread source copy is intact (player keeps working) and the
     // transferred buffer was a copy, not the original.
     expect([...source]).toEqual([...pcm([0.1, 0.2, 0.3, 0.4])]);

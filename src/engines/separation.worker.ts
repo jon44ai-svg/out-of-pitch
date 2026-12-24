@@ -79,9 +79,9 @@ async function runJob(req: Extract<WorkerRequest, { type: "separate" }>): Promis
     );
     const transfer: ArrayBuffer[] = [];
     const wireStems = stems.map((stem) => {
-      const buf = stem.pcm.byteOffset === 0 && stem.pcm.byteLength === stem.pcm.buffer.byteLength
-        ? (stem.pcm.buffer as ArrayBuffer)
-        : (stem.pcm.slice().buffer as ArrayBuffer);
+      const buf = stem.pcm16.byteOffset === 0 && stem.pcm16.byteLength === stem.pcm16.buffer.byteLength
+        ? (stem.pcm16.buffer as ArrayBuffer)
+        : (stem.pcm16.slice().buffer as ArrayBuffer);
       transfer.push(buf);
       return { name: stem.name, pcm: buf, sampleRate: stem.sampleRate };
     });

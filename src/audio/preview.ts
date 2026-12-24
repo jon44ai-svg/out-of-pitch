@@ -1,5 +1,6 @@
 import { hann } from "./stft";
 import { semitonesToFactor } from "./pitch";
+import { pcm16ToFloat } from "./pcm16";
 
 /**
  * Fast pitch preview (roadmap #9). The full phase-vocoder render costs
@@ -102,7 +103,7 @@ export function planPreviewWindow(
  * the returned PCM plays at bufferScale 1/tempo like full renders.
  */
 export function renderPreviewWindow(
-  pcm: Float32Array,
+  pcm: Float32Array | Int16Array,
   sampleRate: number,
   semitones: number,
   tempo: number,
@@ -110,7 +111,8 @@ export function renderPreviewWindow(
 ): Float32Array {
   const startFrame = Math.max(0, Math.floor(window.startSec * sampleRate));
   const endFrame = Math.min(Math.floor(pcm.length / 2), Math.ceil(window.endSec * sampleRate));
-  const slice = pcm.slice(startFrame * 2, Math.max(startFrame, endFrame) * 2);
+  const raw = pcm.slice(startFrame * 2, Math.max(startFrame, endFrame) * 2);
+  const slice = raw instanceof Int16Array ? pcm16ToFloat(raw) : raw;
   let rendered = olaPitchShiftStereo(slice, semitones);
   if (tempo !== 1) rendered = olaStretchStereo(rendered, 1 / tempo);
   return rendered;
