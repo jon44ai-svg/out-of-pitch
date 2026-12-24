@@ -1,14 +1,17 @@
 import type { AudioModel, Stem } from "../types";
 import { encodeWav } from "../audio/audio";
 import { perfFor, type ProgressDetail, type SeparateOptions, type SeparationEngine } from "./engine";
+import { mdxParamsFor, type MdxParams } from "./mdx";
 
 /**
- * Roadmap #2 slice 1: native ORT separation in the APK. Whole-job: the
- * song WAV is staged to app storage in chunks, Java runs Spleeter
- * (STFT/mask/iSTFT + ORT Android XNNPACK), stem WAVs are read back in
- * chunks. No per-segment tensor traffic over the Capacitor bridge.
- * Any native failure (except user cancel) falls back to the worker
- * engine with the reason reported — never a dead end, never silent.
+ * Roadmap #2: native ORT separation in the APK. Whole-job: the song
+ * WAV is staged to app storage in chunks, Java runs the model
+ * (slice 1 Spleeter, slice 2 MDX-Net; STFT/iSTFT + ORT Android
+ * XNNPACK, foreground service with progress/Cancel), stem WAVs are
+ * read back in chunks. No per-segment tensor traffic over the
+ * Capacitor bridge. Any native failure (except user cancel) falls
+ * back to the worker engine with the reason reported — never a dead
+ * end, never silent.
  */
 
 export interface NativeStemDescriptor {
@@ -20,13 +23,30 @@ export interface NativeStemDescriptor {
   sizeBytes: number;
 }
 
+export interface NativeMdxDescriptor {
+  model: NativeStemDescriptor;
+  params: MdxParams;
+}
+
 export interface NativePlugin {
-  capabilities(): Promise<{ available: boolean; nativeSpleeter?: boolean }>;
+  capabilities(): Promise<{ available: boolean; nativeSpleeter?: boolean; nativeMdx?: boolean }>;
   stageBegin(opts: { jobId: string }): Promise<unknown>;
   stageChunk(opts: { jobId: string; base64: string }): Promise<unknown>;
   separateSpleeter(opts: {
     jobId: string;
     stems: NativeStemDescriptor[];
+    threads: number;
+    overlapFraction: number;
+  }): Promise<{
+    stems: { name: string; path: string; sizeBytes: number }[];
+    provider: string;
+    threads: number;
+    segmentMsMedian: number;
+  }>;
+  separateMdx(opts: {
+    jobId: string;
+    model: NativeStemDescriptor;
+    params: MdxParams;
     threads: number;
     overlapFraction: number;
   }): Promise<{
@@ -57,10 +77,10 @@ export function nativePlugin(target: unknown = globalThis): NativePlugin | null 
 }
 
 /**
- * Routing: native only in the APK, only Spleeter (slice 1), never for a
- * checkpoint resume (native has no segment checkpoints), and only when
- * the user picked "native" or hasn't explicitly picked a mode (auto
- * prefers native for Spleeter; explicit "local" means the web engine).
+ * Routing: native only in the APK, only Spleeter/MDX (slices 1-2),
+ * never for a checkpoint resume (native has no segment checkpoints),
+ * and only when the user picked "native" or hasn't explicitly picked
+ * a mode (auto prefers native; explicit "local" means web engine).
  */
 export function shouldUseNative(opts: {
   nativeApp: boolean;
@@ -69,7 +89,8 @@ export function shouldUseNative(opts: {
   computeModeExplicit: boolean | undefined;
   resume: boolean;
 }): boolean {
-  if (!opts.nativeApp || opts.engineKey !== "spleeter" || opts.resume) return false;
+  if (!opts.nativeApp || opts.resume) return false;
+  if (opts.engineKey !== "spleeter" && opts.engineKey !== "mdx") return false;
   if (opts.computeMode === "native") return true;
   return opts.computeMode === "local" && !opts.computeModeExplicit;
 }
@@ -90,6 +111,23 @@ export function stemDescriptors(model: AudioModel): NativeStemDescriptor[] {
       sizeBytes: file.sizeBytes,
     };
   });
+}
+
+/** Single-file MDX descriptor + catalog params for the Java engine. */
+export function mdxDescriptor(model: AudioModel): NativeMdxDescriptor {
+  const file = model.files.find((f) => f.name.endsWith(".onnx")) ?? model.files[0];
+  if (!file) throw new Error(`${model.name}: no model file in catalog.`);
+  return {
+    model: {
+      name: model.id,
+      modelId: model.id,
+      file: file.name,
+      url: file.url,
+      sha256: file.sha256 ?? "",
+      sizeBytes: file.sizeBytes,
+    },
+    params: mdxParamsFor(model.id),
+  };
 }
 
 const CHUNK_BYTES = 512 * 1024;
@@ -141,7 +179,7 @@ export interface NativeRunMeta {
   segmentMsMedian: number;
 }
 
-export class NativeSpleeterEngine implements SeparationEngine {
+export class NativeEngine implements SeparationEngine {
   readonly modelId: string;
   readonly transport = "native" as const;
   lastMeta: NativeRunMeta | null = null;
@@ -181,12 +219,18 @@ export class NativeSpleeterEngine implements SeparationEngine {
         });
       }
       options?.onPhase?.("separating");
-      const result = await this.plugin.separateSpleeter({
-        jobId,
-        stems: stemDescriptors(this.model),
-        threads: Math.max(1, Math.min(6, perf.threads || 4)),
-        overlapFraction: perf.overlapFraction,
-      });
+      const threads = Math.max(1, Math.min(6, perf.threads || 4));
+      const result = this.model.engine === "mdx"
+        ? await this.plugin.separateMdx({
+            jobId, ...mdxDescriptor(this.model),
+            threads, overlapFraction: perf.overlapFraction,
+          })
+        : await this.plugin.separateSpleeter({
+            jobId,
+            stems: stemDescriptors(this.model),
+            threads,
+            overlapFraction: perf.overlapFraction,
+          });
       this.lastMeta = {
         provider: result.provider,
         threads: result.threads,
@@ -224,6 +268,9 @@ export class NativeSpleeterEngine implements SeparationEngine {
   async dispose(): Promise<void> { /* sessions live and die inside the job */ }
 }
 
+/** Slice-1 name kept for callers/tests. */
+export { NativeEngine as NativeSpleeterEngine };
+
 /**
  * Native first, worker fallback on any non-cancel failure. The fallback
  * reason is reported via onFallback so the UI/log never hide it.
@@ -234,7 +281,7 @@ export class NativeOrFallbackEngine implements SeparationEngine {
   readonly workerCapabilities = undefined;
 
   constructor(
-    private readonly native: NativeSpleeterEngine,
+    private readonly native: NativeEngine,
     private readonly makeFallback: () => Promise<SeparationEngine>,
     private readonly onFallback?: (reason: string) => void,
   ) {

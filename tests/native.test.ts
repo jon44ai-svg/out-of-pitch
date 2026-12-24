@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   NativeOrFallbackEngine, NativeSpleeterEngine, base64ToBytes, bytesToBase64,
-  nativePlugin, parseWav16, shouldUseNative, stemDescriptors,
+  mdxDescriptor, nativePlugin, parseWav16, shouldUseNative, stemDescriptors,
   type NativePlugin,
 } from "../src/engines/native";
 import { encodeWav } from "../src/audio/audio";
@@ -29,7 +29,16 @@ describe("native routing (roadmap #2)", () => {
     expect(shouldUseNative({ ...base, computeMode: "companion" })).toBe(false);
     expect(shouldUseNative({ ...base, resume: true })).toBe(false);
     expect(shouldUseNative({ ...base, nativeApp: false })).toBe(false);
-    expect(shouldUseNative({ ...base, engineKey: "mdx" })).toBe(false);
+    expect(shouldUseNative({ ...base, engineKey: "scnet" })).toBe(false);
+  });
+  it("auto/native prefers native for MDX in the APK (slice 2)", () => {
+    expect(shouldUseNative({ ...base, engineKey: "mdx" })).toBe(true);
+    expect(shouldUseNative({ ...base, engineKey: "mdx", computeMode: "native",
+      computeModeExplicit: true })).toBe(true);
+    expect(shouldUseNative({ ...base, engineKey: "mdx",
+      computeModeExplicit: true })).toBe(false);
+    expect(shouldUseNative({ ...base, engineKey: "mdx",
+      computeMode: "companion" })).toBe(false);
   });
   it("plugin absent outside the APK shell", () => {
     expect(nativePlugin({})).toBeNull();
@@ -62,7 +71,7 @@ describe("native WAV + base64 helpers", () => {
 function fakePlugin(overrides: Partial<NativePlugin> = {}): NativePlugin {
   const staged: number[] = [];
   return {
-    capabilities: async () => ({ available: true, nativeSpleeter: true }),
+    capabilities: async () => ({ available: true, nativeSpleeter: true, nativeMdx: true }),
     stageBegin: async () => ({}),
     stageChunk: async ({ base64 }) => { staged.push(base64ToBytes(base64).length); return {}; },
     separateSpleeter: async () => ({
@@ -71,6 +80,13 @@ function fakePlugin(overrides: Partial<NativePlugin> = {}): NativePlugin {
         { name: "accompaniment", path: "/a.wav", sizeBytes: 0 },
       ],
       provider: "xnnpack", threads: 4, segmentMsMedian: 900,
+    }),
+    separateMdx: async () => ({
+      stems: [
+        { name: "vocals", path: "/v.wav", sizeBytes: 0 },
+        { name: "accompaniment", path: "/a.wav", sizeBytes: 0 },
+      ],
+      provider: "xnnpack", threads: 6, segmentMsMedian: 500,
     }),
     cancel: async () => ({}),
     readChunk: async () => ({ base64: "", bytesRead: 0 }),
@@ -119,6 +135,54 @@ describe("native engine + fallback", () => {
     const stems = await engine.separate(new Float32Array(4), 44100, () => undefined);
     expect(stems[0].name).toBe("vocals");
     expect(reasons).toEqual(["ORT session failed"]);
+  });
+
+  it("mdx descriptor carries catalog params per model", () => {
+    const mdxModel = (id: string) => ({
+      id, name: id, engine: "mdx", stems: ["vocals", "accompaniment"],
+      files: [{ name: "m.onnx", url: "https://x/m", sizeBytes: 9, sha256: "bb" }],
+    }) as unknown as AudioModel;
+    expect(mdxDescriptor(mdxModel("voc-ft-4x")).params).toMatchObject(
+      { nFft: 7680, dimF: 2048, dimT: 512, primaryStem: "vocals" });
+    expect(mdxDescriptor(mdxModel("uvr-mdx-net-voc-ft")).params).toMatchObject(
+      { nFft: 7680, dimF: 3072, dimT: 256, compensate: 1.021 });
+    expect(mdxDescriptor(mdxModel("uvr-mdx-net-inst-hq-3")).params).toMatchObject(
+      { nFft: 6144, primaryStem: "accompaniment", residualStem: "vocals" });
+    expect(mdxDescriptor(mdxModel("uvr-mdxnet-kara-2")).params).toMatchObject(
+      { nFft: 5120, dimF: 2048, primaryStem: "backing-vocals",
+        residualStem: "lead-vocals" });
+    expect(mdxDescriptor(mdxModel("kim-vocal-2")).model).toMatchObject(
+      { modelId: "kim-vocal-2", file: "m.onnx", sha256: "bb" });
+  });
+
+  it("native MDX engine routes to separateMdx with params, caps threads at 6", async () => {
+    const stemWav = new Uint8Array(
+      await encodeWav(new Float32Array(4410 * 2).fill(0.1), 44100).arrayBuffer());
+    let seen: { threads: number; dimT: number } | null = null;
+    const plugin = fakePlugin({
+      separateMdx: async (opts) => {
+        seen = { threads: opts.threads, dimT: opts.params.dimT };
+        return {
+          stems: [{ name: "vocals", path: "/v.wav", sizeBytes: stemWav.length }],
+          provider: "xnnpack", threads: opts.threads, segmentMsMedian: 500,
+        };
+      },
+      readChunk: async ({ offset, length }) => {
+        const slice = stemWav.subarray(offset, offset + length);
+        return { base64: bytesToBase64(slice), bytesRead: slice.length };
+      },
+    });
+    const mdxModel = {
+      id: "voc-ft-4x", name: "Voc_FT 4x", engine: "mdx",
+      stems: ["vocals", "accompaniment"],
+      files: [{ name: "Voc_FT_4x_fp16.onnx", url: "https://x/m", sizeBytes: 9 }],
+    } as unknown as AudioModel;
+    const engine = new NativeSpleeterEngine(mdxModel, plugin);
+    const stems = await engine.separate(new Float32Array(4410 * 2), 44100,
+      () => undefined, undefined,
+      { perf: { overlapFraction: 1, stepFraction: 0.25, dutyCycleMs: 0, threads: 8 } });
+    expect(stems[0].name).toBe("vocals");
+    expect(seen).toEqual({ threads: 6, dimT: 512 });
   });
 
   it("cancel does not fall back", async () => {

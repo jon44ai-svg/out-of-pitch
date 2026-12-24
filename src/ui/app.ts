@@ -3797,7 +3797,7 @@ export class App {
         box.append(resetPerf);
         const mode = createPicker({ ariaLabel: "Compute mode", value: this.settings.computeMode, placeholder: "Compute mode",
           options: [
-            ...(this.nativeApp ? [{ value: "native", label: "This device (native)", hint: "Spleeter runs natively in the app (XNNPACK, fastest on-device); other models use the web engine. Falls back with the reason shown if native fails" }] : []),
+            ...(this.nativeApp ? [{ value: "native", label: "This device (native)", hint: "Spleeter and MDX models run natively in the app (XNNPACK, fastest on-device, progress notification); other models use the web engine. Falls back with the reason shown if native fails" }] : []),
             { value: "local", label: this.words.deviceLabel, hint: "separation runs locally, no server needed" },
             { value: "companion", label: "Native companion server (faster)", hint: "SCNet runs natively in the companion (Android Termux onnxruntime counts); other native models need audio-separator. Falls back to this device if the companion cannot separate" },
           ],

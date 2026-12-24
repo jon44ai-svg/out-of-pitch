@@ -38,6 +38,7 @@ final class NativeSpleeter {
 
     static final class Result {
         final List<File> stemFiles = new ArrayList<>();
+        final List<String> stemNames = new ArrayList<>();
         long segmentMsMedian;
         String provider;
     }
@@ -115,6 +116,7 @@ final class NativeSpleeter {
             File out = new File(outDir, stemNames.get(s) + ".wav");
             writeWav16(out, outputs[s], 44100);
             result.stemFiles.add(out);
+            result.stemNames.add(stemNames.get(s));
         }
         Collections.sort(segmentMs);
         result.segmentMsMedian = segmentMs.isEmpty() ? 0

@@ -1,6 +1,10 @@
 package com.jon.outofpitch;
 
+import android.Manifest;
+import android.app.Activity;
 import android.content.Context;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.PowerManager;
 import android.util.Base64;
 
@@ -33,10 +37,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * when the catalog provides one), receives progress events, then reads
  * stem WAVs back in chunks. JSON control only.
  *
- * A partial wake lock is held for the job (WAKE_LOCK permission) so the
- * CPU does not sleep mid-separation with the screen off. No foreground
- * service yet: if Android kills the process in background the job fails
- * and JS falls back to the worker with the reason shown.
+ * A partial wake lock is held for the job (WAKE_LOCK permission) and a
+ * foreground service (SeparationService, dataSync) shows progress +
+ * Cancel in a notification, so separation survives screen-off /
+ * background. Slice 2 adds native MDX (separateMdx, params from JS
+ * catalog descriptors) beside Spleeter.
  */
 @CapacitorPlugin(name = "NativeOrt")
 public class NativeOrtPlugin extends Plugin {
@@ -50,6 +55,7 @@ public class NativeOrtPlugin extends Plugin {
         ret.put("engine", "onnxruntime-android");
         ret.put("providers", "xnnpack,cpu");
         ret.put("nativeSpleeter", true);
+        ret.put("nativeMdx", true);
         call.resolve(ret);
     }
 
@@ -91,10 +97,83 @@ public class NativeOrtPlugin extends Plugin {
         String jobId = call.getString("jobId");
         JSArray stems = call.getArray("stems");
         if (jobId == null || stems == null) { call.reject("jobId/stems required"); return; }
-        int threads = call.getInt("threads", 4);
+        int threads = Math.max(1, Math.min(6, call.getInt("threads", 4)));
         double overlapFraction = call.getDouble("overlapFraction", 1.0);
+        runJob(call, jobId, threads, "Separating (native)", cancelled -> {
+            List<File> modelFiles = new ArrayList<>();
+            List<String> stemNames = new ArrayList<>();
+            for (int i = 0; i < stems.length(); i++) {
+                JSONObject stem = stems.getJSONObject(i);
+                stemNames.add(stem.getString("name"));
+                modelFiles.add(ensureModelFile(
+                        stem.getString("modelId"), stem.getString("file"),
+                        stem.getString("url"),
+                        stem.optString("sha256", ""),
+                        stem.optLong("sizeBytes", 0), cancelled));
+            }
+            File dir = jobDir(jobId);
+            return new NativeSpleeter().separate(
+                    new File(dir, "input.wav"), modelFiles, stemNames,
+                    new File(dir, "stems"), threads, overlapFraction, cancelled,
+                    progressListener(jobId));
+        });
+    }
+
+    @PluginMethod
+    public void separateMdx(PluginCall call) {
+        String jobId = call.getString("jobId");
+        JSObject model = call.getObject("model");
+        JSObject paramsObj = call.getObject("params");
+        if (jobId == null || model == null || paramsObj == null) {
+            call.reject("jobId/model/params required");
+            return;
+        }
+        int threads = Math.max(1, Math.min(6, call.getInt("threads", 4)));
+        double overlapFraction = call.getDouble("overlapFraction", 1.0);
+        NativeMdx.Params params = new NativeMdx.Params();
+        params.nFft = paramsObj.optInt("nFft", 7680);
+        params.dimF = paramsObj.optInt("dimF", 3072);
+        params.dimT = paramsObj.optInt("dimT", 256);
+        params.compensate = paramsObj.optDouble("compensate", 1.021);
+        params.primaryStem = paramsObj.optString("primaryStem", "vocals");
+        params.residualStem = paramsObj.optString("residualStem", "accompaniment");
+        runJob(call, jobId, threads, "Separating (native)", cancelled -> {
+            File modelFile = ensureModelFile(
+                    model.getString("modelId"), model.getString("file"),
+                    model.getString("url"),
+                    model.optString("sha256", ""),
+                    model.optLong("sizeBytes", 0), cancelled);
+            File dir = jobDir(jobId);
+            return new NativeMdx(params).separate(
+                    new File(dir, "input.wav"), modelFile,
+                    new File(dir, "stems"), threads, overlapFraction, cancelled,
+                    progressListener(jobId));
+        });
+    }
+
+    private interface JobBody {
+        NativeSpleeter.Result run(AtomicBoolean cancelled) throws Exception;
+    }
+
+    private NativeSpleeter.Progress progressListener(String jobId) {
+        return (fraction, segmentIndex, segmentCount) -> {
+            JSObject event = new JSObject();
+            event.put("jobId", jobId);
+            event.put("fraction", fraction);
+            event.put("segmentIndex", segmentIndex);
+            event.put("segmentCount", segmentCount);
+            notifyListeners("nativeProgress", event);
+            SeparationService.update(fraction,
+                    "Segment " + segmentIndex + " of " + segmentCount);
+        };
+    }
+
+    private void runJob(PluginCall call, String jobId, int threads,
+                        String title, JobBody body) {
         AtomicBoolean cancelled = new AtomicBoolean(false);
         jobs.put(jobId, cancelled);
+        requestNotificationPermission();
+        SeparationService.start(getContext(), title, cancelled);
         new Thread(() -> {
             PowerManager.WakeLock wakeLock = null;
             try {
@@ -103,36 +182,14 @@ public class NativeOrtPlugin extends Plugin {
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
                         "outofpitch:separation");
                 wakeLock.acquire(60 * 60 * 1000L);
-                List<File> modelFiles = new ArrayList<>();
-                List<String> stemNames = new ArrayList<>();
-                for (int i = 0; i < stems.length(); i++) {
-                    JSONObject stem = stems.getJSONObject(i);
-                    stemNames.add(stem.getString("name"));
-                    modelFiles.add(ensureModelFile(
-                            stem.getString("modelId"), stem.getString("file"),
-                            stem.getString("url"),
-                            stem.optString("sha256", ""),
-                            stem.optLong("sizeBytes", 0), cancelled));
-                }
-                File dir = jobDir(jobId);
-                NativeSpleeter.Result result = new NativeSpleeter().separate(
-                        new File(dir, "input.wav"), modelFiles, stemNames,
-                        new File(dir, "stems"), threads, overlapFraction, cancelled,
-                        (fraction, segmentIndex, segmentCount) -> {
-                            JSObject event = new JSObject();
-                            event.put("jobId", jobId);
-                            event.put("fraction", fraction);
-                            event.put("segmentIndex", segmentIndex);
-                            event.put("segmentCount", segmentCount);
-                            notifyListeners("nativeProgress", event);
-                        });
+                NativeSpleeter.Result result = body.run(cancelled);
                 JSArray outStems = new JSArray();
-                for (int i = 0; i < stemNames.size(); i++) {
-                    JSObject s = new JSObject();
-                    s.put("name", stemNames.get(i));
-                    s.put("path", result.stemFiles.get(i).getAbsolutePath());
-                    s.put("sizeBytes", result.stemFiles.get(i).length());
-                    outStems.put(s);
+                for (int i = 0; i < result.stemFiles.size(); i++) {
+                    JSObject stem = new JSObject();
+                    stem.put("name", result.stemNames.get(i));
+                    stem.put("path", result.stemFiles.get(i).getAbsolutePath());
+                    stem.put("sizeBytes", result.stemFiles.get(i).length());
+                    outStems.put(stem);
                 }
                 JSObject ret = new JSObject();
                 ret.put("stems", outStems);
@@ -144,9 +201,21 @@ public class NativeOrtPlugin extends Plugin {
                 call.reject(e.getMessage() != null ? e.getMessage() : "native separation failed");
             } finally {
                 jobs.remove(jobId);
+                SeparationService.stop(getContext());
                 if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
             }
-        }, "native-spleeter").start();
+        }, "native-separation").start();
+    }
+
+    private void requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        Activity activity = getActivity();
+        if (activity == null) return;
+        if (activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            activity.requestPermissions(
+                    new String[]{Manifest.permission.POST_NOTIFICATIONS}, 4711);
+        }
     }
 
     @PluginMethod
