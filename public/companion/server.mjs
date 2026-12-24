@@ -333,6 +333,58 @@ export const AUDIO_SEPARATOR_MODELS = {
       max: ["--mdxc_overlap", "8"],
     },
   },
+  // Roadmap #17 cleanup (v0.7.27): FoxJoy VR-architecture models via
+  // audio-separator. Verified 2026-12-24: exact filenames + sha256 in
+  // audio-separator model-checksums.json (DeNoise-Lite 0023492f...,
+  // DeEcho-DeReverb e644028e..., De-Echo-Aggressive 1bd1d79d...);
+  // sizes are HF rounded MB (exact bytes unverified). No per-file
+  // license stated (UVR zoo): download-on-demand onto the user's own
+  // companion, credit FoxJoy/UVR, never bundled/hosted. VR aggression:
+  // heaviness maps eco gentler -> max stronger. DeNoise stem labels
+  // are unverified upstream, so aliases cover the plausible names and
+  // unknown labels pass through honestly instead of being renamed.
+  "UVR-DeNoise-Lite.pth": {
+    arch: "vr",
+    quality: true,
+    stems: ["denoised", "noise"],
+    stemAliases: {
+      "no noise": "denoised", clean: "denoised", denoised: "denoised",
+      noise: "noise",
+    },
+    downloadNote: "~18 MB checkpoint downloads on the companion on first run",
+    heavinessArgs: {
+      eco: ["--vr_aggression", "2"],
+      balanced: ["--vr_aggression", "4"],
+      max: ["--vr_aggression", "6"],
+    },
+  },
+  "UVR-DeEcho-DeReverb.pth": {
+    arch: "vr",
+    quality: true,
+    stems: ["no-reverb", "reverb"],
+    stemAliases: {
+      "no reverb": "no-reverb", "vocals (no reverb)": "no-reverb",
+      reverb: "reverb", "vocals (reverb)": "reverb",
+    },
+    downloadNote: "~224 MB checkpoint downloads on the companion on first run",
+    heavinessArgs: {
+      eco: ["--vr_aggression", "3"],
+      balanced: ["--vr_aggression", "4"],
+      max: ["--vr_aggression", "5"],
+    },
+  },
+  "UVR-De-Echo-Aggressive.pth": {
+    arch: "vr",
+    quality: true,
+    stems: ["no-echo", "echo"],
+    stemAliases: { "no echo": "no-echo", echo: "echo" },
+    downloadNote: "~127 MB checkpoint downloads on the companion on first run",
+    heavinessArgs: {
+      eco: ["--vr_aggression", "3"],
+      balanced: ["--vr_aggression", "5"],
+      max: ["--vr_aggression", "8"],
+    },
+  },
   // Browser MDX models also run natively here when compute mode is
   // companion (pre-#3a behaviour, now allowlisted instead of free-form).
   "UVR-MDX-NET-Voc_FT.onnx": {

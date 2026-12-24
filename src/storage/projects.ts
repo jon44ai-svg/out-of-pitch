@@ -42,6 +42,10 @@ export interface ProjectMeta {
   sampleRate: number;
   durationSec: number;
   stems: ProjectStemMeta[];
+  /** Roadmap #13: optional B stem set for A/B compare (bstem-<i>.wav). */
+  bStems?: ProjectStemMeta[];
+  bModelId?: string;
+  bModelName?: string;
   loopRegion: { startSec: number; endSec: number; on: boolean } | null;
   /** Roadmap #7: key/BPM analysis + global transpose + tempo (optional, older projects lack it). */
   musicTools?: {
@@ -77,6 +81,10 @@ export interface ProjectSaveInput {
     eq?: StemEq;
     solo?: boolean;
   }[];
+  /** Roadmap #13 B set; omit/null = project has no B. */
+  bStems?: ProjectSaveInput["stems"] | null;
+  bModelId?: string;
+  bModelName?: string;
   loopRegion: ProjectMeta["loopRegion"];
   musicTools?: ProjectMeta["musicTools"];
   appVersion: string;
@@ -311,7 +319,20 @@ export class ProjectStore {
       eq: stem.eq ?? defaultMix().eq,
       solo: !!stem.solo,
     }));
+    const bStemMetas: ProjectStemMeta[] = (input.bStems ?? []).map((stem, i) => ({
+      name: stem.name,
+      file: `bstem-${i}.wav`,
+      frames: stem.pcm.length / 2,
+      semitones: stem.semitones,
+      gain: stem.gain,
+      muted: stem.muted,
+      detached: stem.detached,
+      pan: stem.pan ?? defaultMix().pan,
+      eq: stem.eq ?? defaultMix().eq,
+      solo: !!stem.solo,
+    }));
     const wavs = input.stems.map((stem) => encodeWav(stem.pcm, input.sampleRate));
+    const bWavs = (input.bStems ?? []).map((stem) => encodeWav(stem.pcm, input.sampleRate));
     const meta: ProjectMeta = {
       schema: 1,
       id,
@@ -323,6 +344,9 @@ export class ProjectStore {
       sampleRate: input.sampleRate,
       durationSec: input.durationSec,
       stems: stemMetas,
+      ...(bStemMetas.length
+        ? { bStems: bStemMetas, bModelId: input.bModelId, bModelName: input.bModelName }
+        : {}),
       loopRegion: input.loopRegion,
       musicTools: input.musicTools ?? null,
       createdAt: existing?.createdAt ?? now,
@@ -332,10 +356,21 @@ export class ProjectStore {
     };
     meta.sizeBytes =
       wavs.reduce((sum, wav) => sum + wav.size, 0) +
+      bWavs.reduce((sum, wav) => sum + wav.size, 0) +
       new TextEncoder().encode(JSON.stringify(meta)).length;
     try {
       for (let i = 0; i < wavs.length; i++) {
         await this.backend.write(`${id}/${stemMetas[i].file}`, wavs[i]);
+      }
+      for (let i = 0; i < bWavs.length; i++) {
+        await this.backend.write(`${id}/${bStemMetas[i].file}`, bWavs[i]);
+      }
+      // Updating a project that dropped its B set: remove stale B files
+      // so storage accounting stays honest.
+      if (existing?.bStems && !bStemMetas.length) {
+        for (const old of existing.bStems) {
+          await this.backend.write(`${id}/${old.file}`, new Blob([])).catch(() => undefined);
+        }
       }
       this.saveIndex(upsertProject(this.list(), meta));
     } catch (err) {
@@ -346,7 +381,9 @@ export class ProjectStore {
   }
 
   /** Load meta + stem PCM. Throws with the missing stem named, never partial. */
-  async load(id: string): Promise<{ meta: ProjectMeta; stems: RestoredStemState[] }> {
+  async load(id: string): Promise<{
+    meta: ProjectMeta; stems: RestoredStemState[]; bStems: RestoredStemState[];
+  }> {
     const meta = this.list().find((p) => p.id === id);
     if (!meta) throw new Error("That project is no longer in the list.");
     const loaded: { name: string; pcm: Float32Array; sampleRate: number }[] = [];
@@ -356,7 +393,19 @@ export class ProjectStore {
       const { pcm, sampleRate } = decodeWavPcm(await blob.arrayBuffer());
       loaded.push({ name: stem.name, pcm, sampleRate });
     }
-    return { meta, stems: restoreStemStates(meta, loaded) };
+    const bLoaded: { name: string; pcm: Float32Array; sampleRate: number }[] = [];
+    for (const stem of meta.bStems ?? []) {
+      const blob = await this.backend.read(`${id}/${stem.file}`);
+      if (!blob) throw new Error(`Project B stem "${stem.name}" is missing from storage — the project cannot be loaded.`);
+      const { pcm, sampleRate } = decodeWavPcm(await blob.arrayBuffer());
+      bLoaded.push({ name: stem.name, pcm, sampleRate });
+    }
+    const bMeta = { ...meta, stems: meta.bStems ?? [] };
+    return {
+      meta,
+      stems: restoreStemStates(meta, loaded),
+      bStems: restoreStemStates(bMeta, bLoaded),
+    };
   }
 
   async delete(id: string): Promise<void> {

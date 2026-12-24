@@ -1,5 +1,13 @@
 # Termux setup changelog — Jon's realme 11 Pro+ (Dimensity 7050)
 
+## 2026-12-24 v0.7.27 companion (cleanup models)
+- No new Termux packages. Companion 0.7.27 allowlists FoxJoy VR cleanup
+  models via existing audio-separator: UVR-DeNoise-Lite.pth (~18 MB),
+  UVR-DeEcho-DeReverb.pth (~224 MB), UVR-De-Echo-Aggressive.pth
+  (~127 MB), downloaded by audio-separator into
+  ~/.cache/out-of-pitch-companion/models on first run of each.
+  Update: UPDATE=1 zsh ~/companion-termux.zsh
+
 ## 2026-12-24 v0.7.24 companion
 - No new Termux packages. Companion gains /jobs API (progress/cancel) and Mel-Band RoFormer Kim (vocals_mel_band_roformer.ckpt, ~913 MB downloaded by audio-separator into ~/.cache/out-of-pitch-companion/models on first Mel-Band run; est. 10-15 min eco, plug in). Update: UPDATE=1 zsh ~/companion-termux.zsh
 

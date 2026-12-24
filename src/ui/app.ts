@@ -59,6 +59,10 @@ import {
 } from "../storage/batchQueue";
 import { createZipBlob, safeFileName } from "../audio/zip";
 import { shareOrDownload } from "./shareExport";
+import { ensembleStems, type EnsembleResult } from "../audio/ensemble";
+import {
+  clearAppCaches, clearOpfsDir, measureStorage, type StorageReport,
+} from "../storage/storageManager";
 
 type View = "studio" | "songs" | "library" | "youtube" | "settings";
 
@@ -142,6 +146,18 @@ export class App {
   private savingProject = false;
   /** Model that produced the current stems (for project metadata). */
   private stemsModel: { id: string; name: string } | null = null;
+  // Roadmap #13 A/B ensemble: B is a second separation of the same song
+  // with another model. abMode picks what Stems preview plays; position
+  // is kept across toggles (player.refresh restarts at same offset).
+  private stemsB: StemState[] = [];
+  private stemsBModel: { id: string; name: string } | null = null;
+  private abMode: "a" | "b" | "ensemble" = "a";
+  private ensembleCache: {
+    a: StemState[]; b: StemState[]; result: EnsembleResult; states: StemState[];
+  } | null = null;
+  // Roadmap #18 storage manager (Settings): measured on demand.
+  private storageReport: StorageReport | null = null;
+  private storageMeasuring = false;
   // Roadmap #7 music tools: detected key/BPM for the current song, a
   // global transpose offset (added to every stem's own pitch, so
   // per-stem offsets survive), and tempo (pitch-preserved render).
@@ -265,8 +281,9 @@ export class App {
         pcm: this.renderOriginal(), sampleRate: this.source.sampleRate, gain: 1, bufferScale,
       }];
     }
-    const anySolo = this.stems.some((state) => state.solo);
-    return this.stems
+    const states = this.activeStemStates();
+    const anySolo = states.some((state) => state.solo);
+    return states
       .filter((state) => isAudible(state, anySolo))
       .map((state) => ({
         id: state.stem.name,
@@ -457,6 +474,90 @@ export class App {
     if (this.player.mode === "stems") void this.player.refresh();
   }
 
+  /** Stem set Stems preview plays right now (roadmap #13). */
+  private activeStemStates(): StemState[] {
+    if (this.abMode === "b" && this.stemsB.length) return this.stemsB;
+    if (this.abMode === "ensemble" && this.stemsB.length) {
+      return this.ensembleStates();
+    }
+    return this.stems;
+  }
+
+  /** Gain-aligned average states, mixer settings synced from A. */
+  private ensembleStates(): StemState[] {
+    if (!this.ensembleCache ||
+        this.ensembleCache.a !== this.stems ||
+        this.ensembleCache.b !== this.stemsB) {
+      const result = ensembleStems(
+        this.stems.map((st) => st.stem), this.stemsB.map((st) => st.stem));
+      const states = result.stems.map((stem, i) => ({
+        stem, semitones: this.stems[i].semitones, gain: this.stems[i].gain,
+        pan: this.stems[i].pan, eq: this.stems[i].eq, solo: this.stems[i].solo,
+        muted: this.stems[i].muted, detached: this.stems[i].detached,
+        rendered: null,
+      }));
+      this.ensembleCache = { a: this.stems, b: this.stemsB, result, states };
+    }
+    // Mixer edits on A apply to the ensemble live.
+    this.ensembleCache.states.forEach((state, i) => {
+      const a = this.stems[i];
+      if (!a) return;
+      state.semitones = a.semitones; state.gain = a.gain; state.pan = a.pan;
+      state.eq = a.eq; state.solo = a.solo; state.muted = a.muted;
+      state.detached = a.detached;
+    });
+    return this.ensembleCache.states;
+  }
+
+  private setAbMode(mode: "a" | "b" | "ensemble"): void {
+    this.abMode = mode;
+    const label = mode === "a" ? `A (${this.stemsModel?.name ?? "current"})`
+      : mode === "b" ? `B (${this.stemsBModel?.name ?? "second model"})`
+      : "ensemble average of A and B";
+    this.status = `Previewing ${label} — position kept.`;
+    this.addLog("app", `ab preview=${mode}`);
+    if (this.player.mode !== "stems") void this.player.setMode("stems");
+    else void this.player.refresh();
+    this.render();
+  }
+
+  private discardB(note: string): void {
+    this.stemsB = [];
+    this.stemsBModel = null;
+    this.ensembleCache = null;
+    this.abMode = "a";
+    this.status = note;
+    this.refreshPlayerIfStems();
+    this.render();
+  }
+
+  /** Accept a finished separation as A (default) or as the B set (#13). */
+  private acceptStems(
+    stems: { name: string; pcm: Float32Array; sampleRate: number }[],
+    model: { id: string; name: string },
+    asB: boolean,
+  ): void {
+    const states = stems.map((stem) => ({
+      stem, semitones: 0, gain: 1, pan: 0, eq: { low: 0, mid: 0, high: 0 },
+      solo: false, muted: false, detached: false, rendered: null,
+    }));
+    if (asB) {
+      this.stemsB = states;
+      this.stemsBModel = model;
+      this.ensembleCache = null;
+      this.abMode = "b";
+    } else {
+      this.stems = states;
+      this.stemsModel = model;
+      this.stemsB = [];
+      this.stemsBModel = null;
+      this.ensembleCache = null;
+      this.abMode = "a";
+      this.currentProjectId = null;
+      this.projectNameDraft = null;
+    }
+  }
+
   /**
    * Peaks for a PCM buffer, or null while computing (chunked, then a
    * re-render swaps the placeholder for the real waveform). Original
@@ -626,7 +727,7 @@ export class App {
     }
     try {
       this.source = await decodeAudioFile(blob, song.title, song.origin);
-      if (!opts.keepStems) this.stems = [];
+      if (!opts.keepStems) { this.stems = []; this.stemsB = []; this.stemsBModel = null; this.abMode = "a"; this.ensembleCache = null; }
       this.player.load(song.title, this.source.durationSec);
       if (opts.keepStems && this.stems.length) void this.player.setMode("stems");
       this.selectedSongId = song.id;
@@ -1028,6 +1129,7 @@ export class App {
     if (!this.source) row.append(el("span", "meta", "Select or upload a song first."));
     section.append(row);
 
+    if (this.stems.length) section.append(this.abCompareView(chosen));
     if (this.stems.length) section.append(this.stemMixer());
     return section;
   }
@@ -1050,7 +1152,7 @@ export class App {
 
   private async runSeparation(
     modelId: string,
-    opts: { resume?: CheckpointMeta; route?: BatchRoute } = {},
+    opts: { resume?: CheckpointMeta; route?: BatchRoute; asB?: boolean } = {},
   ): Promise<boolean> {
     const model = this.catalog.find((m) => m.id === modelId);
     if (!model || !this.source || !model.engine) return false;
@@ -1135,12 +1237,12 @@ export class App {
           const decoded = await decodeAudioFile(sb.wav, sb.name, "companion");
           stems.push({ name: sb.name, pcm: decoded.pcm, sampleRate: decoded.sampleRate });
         }
-        this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, pan: 0, eq: { low: 0, mid: 0, high: 0 }, solo: false, muted: false, detached: false, rendered: null }));
-        this.stemsModel = { id: model.id, name: model.name };
-        this.currentProjectId = null;
-        this.projectNameDraft = null;
-        if (this.player.state !== "playing") void this.player.setMode("stems");
-        this.status = `Stems ready from companion: ${stems.map((x) => stemLabel(x.name)).join(", ")}` +
+        this.acceptStems(stems, { id: model.id, name: model.name }, !!opts.asB);
+        if (opts.asB) void this.player.setMode("stems");
+        else if (this.player.state !== "playing") void this.player.setMode("stems");
+        this.status = (opts.asB
+          ? `B stems ready from companion (${model.name}) — toggle A/B/Ensemble to compare, position is kept. `
+          : `Stems ready from companion: ${stems.map((x) => stemLabel(x.name)).join(", ")}`) +
           (meta?.provider ? ` (${meta.provider}, ${meta.threads} threads` +
             (meta.segmentMsMedian ? `, ${meta.segmentMsMedian}ms/segment` : "") + ")" : "") + ".";
         this.addLog("separation", `companion done ${model.name}` +
@@ -1300,13 +1402,13 @@ export class App {
       this.addLog("separation", `done ${model.name} in ${((performance.now() - this.engineStartedAt) / 1000).toFixed(1)}s engine, ${((performance.now() - this.separationStartedAt) / 1000).toFixed(1)}s total` +
         (medianSegmentMs !== null ? ` segmentMsMedian=${medianSegmentMs}` : ""));
       await clearCheckpoint(); this.checkpoint = null;
-      this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, pan: 0, eq: { low: 0, mid: 0, high: 0 }, solo: false, muted: false, detached: false, rendered: null }));
-        this.stemsModel = { id: model.id, name: model.name };
-        this.currentProjectId = null;
-        this.projectNameDraft = null;
-      if (this.player.state !== "playing") void this.player.setMode("stems");
+      this.acceptStems(stems, { id: model.id, name: model.name }, !!opts.asB);
+      if (opts.asB) void this.player.setMode("stems");
+      else if (this.player.state !== "playing") void this.player.setMode("stems");
       separatedOk = true;
-      this.status = `Stems ready: ${stems.map((s) => stemLabel(s.name)).join(", ")}. Pitch each one below.`;
+      this.status = opts.asB
+        ? `B stems ready (${model.name}) — toggle A/B/Ensemble to compare, position is kept.`
+        : `Stems ready: ${stems.map((s) => stemLabel(s.name)).join(", ")}. Pitch each one below.`;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       // Cancelling is not a failure; and translate ORT's cryptic
@@ -1440,6 +1542,82 @@ export class App {
       wrap.append(el("p", "meta",
         `At ${this.tempo.toFixed(2)}x this plays at about ${Math.round(a.bpm * this.tempo)} BPM.`));
     }
+    return wrap;
+  }
+
+  /** Roadmap #13: separate with a second model, A/B/ensemble compare. */
+  private abCompareView(chosen: AudioModel | undefined): HTMLElement {
+    const wrap = el("div", "ab-compare");
+    wrap.append(el("h3", "", "Compare models (A/B)"));
+    const aName = this.stemsModel?.name ?? "current stems";
+    if (!this.stemsB.length) {
+      wrap.append(el("p", "meta",
+        `A is ${aName}. Pick a different model above and separate it as B ` +
+        "to compare both on the same song, or average them (ensemble)."));
+      const asB = el("button", "primary",
+        chosen ? `Separate as B with ${chosen.name}` : "Separate as B");
+      asB.disabled = this.separating || !this.source || !chosen ||
+        !isSelectableSeparation(chosen) || chosen.id === this.stemsModel?.id;
+      asB.title = chosen?.id === this.stemsModel?.id
+        ? "B must use a different model than A" : "Run the selected model as the B set";
+      asB.onclick = () => { if (chosen) void this.runSeparation(chosen.id, { asB: true }); };
+      const row = el("div", "row");
+      row.append(asB);
+      if (chosen?.id === this.stemsModel?.id) {
+        row.append(el("span", "meta", "Select a different model above for B."));
+      }
+      wrap.append(row);
+      return wrap;
+    }
+    const bName = this.stemsBModel?.name ?? "second model";
+    const result = ensembleStems(
+      this.stems.map((st) => st.stem), this.stemsB.map((st) => st.stem));
+    wrap.append(el("p", "meta",
+      `A: ${aName} · B: ${bName}. Ensemble = gain-aligned average of ` +
+      `${result.averaged.map(stemLabel).join(", ") || "no matching stems"}` +
+      (result.onlyA.length
+        ? `; ${result.onlyA.map(stemLabel).join(", ")} only in A (kept as A)` : "") +
+      (result.onlyB.length
+        ? `; ${result.onlyB.map(stemLabel).join(", ")} only in B (not in ensemble)` : "") +
+      ". Averaging can soften artifacts, and can also blur — trust your ears."));
+    const row = el("div", "row");
+    for (const [mode, label] of [
+      ["a", `A · ${aName}`], ["b", `B · ${bName}`], ["ensemble", "Ensemble"],
+    ] as const) {
+      const btn = el("button", this.abMode === mode ? "primary" : "", label);
+      btn.setAttribute("aria-pressed", String(this.abMode === mode));
+      btn.onclick = () => this.setAbMode(mode);
+      row.append(btn);
+    }
+    wrap.append(row);
+    const keep = el("div", "row");
+    const keepA = el("button", "", "Keep A, discard B");
+    keepA.onclick = () => this.discardB(`Kept A (${aName}); B discarded.`);
+    const keepB = el("button", "", "Keep B as stems");
+    keepB.onclick = () => {
+      this.stems = this.stemsB;
+      this.stemsModel = this.stemsBModel;
+      this.discardB(`Kept B (${bName}) as the stems; A discarded. Save the project to keep them.`);
+    };
+    const useEnsemble = el("button", "", "Use ensemble as stems");
+    useEnsemble.disabled = !result.averaged.length;
+    useEnsemble.onclick = () => {
+      const states = this.ensembleStates().map((state) => ({
+        ...state, rendered: null, renderedKey: undefined,
+      }));
+      this.stems = states;
+      this.stemsModel = {
+        id: "ensemble",
+        name: `Ensemble (${aName} + ${bName})`,
+      };
+      this.discardB("Ensemble average is now the stem set; A and B discarded. " +
+        "Save the project to keep it.");
+    };
+    keep.append(keepA, keepB, useEnsemble);
+    wrap.append(keep);
+    wrap.append(el("p", "meta",
+      "Saving the project keeps both A and B (bigger file); discarding B " +
+      "before saving keeps only A."));
     return wrap;
   }
 
@@ -1630,7 +1808,8 @@ export class App {
   private projectSaveRow(): HTMLElement {
     const box = el("div", "project-save");
     const current = this.projects.find((x) => x.id === this.currentProjectId);
-    const stemBytes = this.stems.reduce((sum, st) => sum + st.stem.pcm.length * 2 + 44, 0);
+    const stemBytes = [...this.stems, ...this.stemsB]
+      .reduce((sum, st) => sum + st.stem.pcm.length * 2 + 44, 0);
     box.append(el("h4", "", current ? `Project: ${current.name}` : "Save as project"));
     const row = el("div", "row");
     const name = el("input");
@@ -1678,6 +1857,13 @@ export class App {
           gain: st.gain, muted: st.muted, detached: st.detached,
           pan: st.pan, eq: st.eq, solo: st.solo,
         })),
+        bStems: this.stemsB.length ? this.stemsB.map((st) => ({
+          name: st.stem.name, pcm: st.stem.pcm, semitones: st.semitones,
+          gain: st.gain, muted: st.muted, detached: st.detached,
+          pan: st.pan, eq: st.eq, solo: st.solo,
+        })) : null,
+        bModelId: this.stemsBModel?.id,
+        bModelName: this.stemsBModel?.name,
         loopRegion: this.player.loopRegion
           ? { ...this.player.loopRegion, on: this.player.loopRegionOn } : null,
         musicTools: {
@@ -1713,9 +1899,14 @@ export class App {
     this.status = `Loading project "${meta.name}"…`;
     this.renderStatus();
     try {
-      const { stems } = await this.projectStore.load(meta.id);
+      const { stems, bStems } = await this.projectStore.load(meta.id);
       this.stems = stems;
       this.stemsModel = { id: meta.modelId, name: meta.modelName };
+      this.stemsB = bStems;
+      this.stemsBModel = bStems.length
+        ? { id: meta.bModelId ?? "unknown", name: meta.bModelName ?? "B model" } : null;
+      this.abMode = "a";
+      this.ensembleCache = null;
       this.currentProjectId = meta.id;
       this.projectNameDraft = null;
       if (this.catalog.some((m) => m.id === meta.modelId)) {
@@ -1759,7 +1950,9 @@ export class App {
       }
       this.view = "studio";
       this.status = `Project "${meta.name}" loaded: ${meta.stems.length} stems from ${meta.modelName}, ` +
-        `mixer settings restored.${originalNote}`;
+        `mixer settings restored.` +
+        (bStems.length ? ` B set (${this.stemsBModel?.name}) restored for A/B compare.` : "") +
+        originalNote;
       this.addLog("app", `project loaded ${meta.id}`);
     } catch (err) {
       this.status = `Could not load project "${meta.name}": ${err instanceof Error ? err.message : String(err)}`;
@@ -1804,7 +1997,11 @@ export class App {
     const bar = el("section", "player-bar");
     bar.setAttribute("aria-label", "Music player");
     const title = el("div", "player-title",
-      `${this.player.title} — ${this.player.mode === "stems" ? "stems preview" : "original"}`);
+      `${this.player.title} — ${this.player.mode === "stems"
+          ? this.stemsB.length
+            ? `${this.abMode === "ensemble" ? "ensemble" : this.abMode.toUpperCase()} stems preview`
+            : "stems preview"
+          : "original"}`);
     title.dataset.player = "title";
     const controls = el("div", "row player-controls");
     const mk = (action: string, label: string, primary = false) => {
@@ -1835,6 +2032,17 @@ export class App {
     if (this.player.mode === "stems") stemsBtn.classList.add("active");
     stemsBtn.onclick = () => void this.player.setMode("stems");
     controls.append(back, toggle, stop, fwd, loop, original, stemsBtn);
+    if (this.stemsB.length) {
+      for (const [mode, label] of [["a", "A"], ["b", "B"], ["ensemble", "Ens"]] as const) {
+        const btn = mk(`ab-${mode}`, label);
+        btn.title = mode === "ensemble"
+          ? "Preview ensemble average of A and B"
+          : `Preview ${mode.toUpperCase()} stems`;
+        if (this.player.mode === "stems" && this.abMode === mode) btn.classList.add("active");
+        btn.onclick = () => this.setAbMode(mode);
+        controls.append(btn);
+      }
+    }
 
     const seekRow = el("div", "row player-seek-row");
     const time = el("span", "player-time", formatTime(this.player.positionSec()));
@@ -1929,7 +2137,11 @@ export class App {
     const title = q("title");
     if (title) {
       title.textContent =
-        `${this.player.title} — ${this.player.mode === "stems" ? "stems preview" : "original"}`;
+        `${this.player.title} — ${this.player.mode === "stems"
+          ? this.stemsB.length
+            ? `${this.abMode === "ensemble" ? "ensemble" : this.abMode.toUpperCase()} stems preview`
+            : "stems preview"
+          : "original"}`;
     }
     for (const [action, active] of [
       ["loop", this.player.loop],
@@ -1940,6 +2152,10 @@ export class App {
       node?.classList.toggle("active", active);
       if (action === "loop") node?.setAttribute("aria-pressed", String(active));
       if (action === "stems") (node as HTMLButtonElement | null)!.disabled = !this.stems.length;
+    }
+    for (const mode of ["a", "b", "ensemble"] as const) {
+      q(`ab-${mode}`)?.classList.toggle("active",
+        this.player.mode === "stems" && this.abMode === mode);
     }
     if (!this.playerScrubbing) {
       const seek = q("seek") as HTMLInputElement | null;
@@ -2936,6 +3152,162 @@ export class App {
   }
 
   // ---------- Settings ----------
+  /** Roadmap #18: measured storage by category + per-item delete. */
+  private storageView(): HTMLElement {
+    const wrap = el("div", "storage-manager");
+    const report = this.storageReport;
+    const measure = el("button", "primary",
+      this.storageMeasuring ? "Measuring…" : report ? "Measure again" : "Measure storage");
+    measure.disabled = this.storageMeasuring;
+    measure.onclick = () => void this.refreshStorage();
+    wrap.append(measure);
+    if (!report) {
+      wrap.append(el("p", "meta",
+        "Measures what this app actually keeps on this device: downloaded " +
+        "models, saved songs, projects, waveform cache and checkpoints."));
+      return wrap;
+    }
+    if (!report.persistent) {
+      wrap.append(el("p", "meta",
+        `Persistent storage is unavailable here (${this.words.noStorage}) — ` +
+        "downloads and projects last this session only."));
+    }
+    const quota = report.quotaBytes
+      ? ` of ${sizeLabel(report.quotaBytes)} available to this app` : "";
+    const usage = report.usageBytes !== null
+      ? ` Browser-reported usage: ${sizeLabel(report.usageBytes)}${quota}.` : "";
+    wrap.append(el("p", "meta",
+      `Measured app data: ${sizeLabel(report.totalBytes)}.${usage}`));
+    for (const cat of report.categories) {
+      const head = el("div", "row");
+      head.append(el("strong", "", `${cat.label}: ${sizeLabel(cat.bytes)}`));
+      if (cat.id === "peaks" && cat.bytes > 0) {
+        const clear = el("button", "", "Clear waveform cache");
+        clear.onclick = () => void this.clearStorageDir("peaks",
+          "Waveform cache cleared — waveforms recompute when needed.");
+        head.append(clear);
+      }
+      if (cat.id === "checkpoints" && cat.bytes > 0) {
+        const clear = el("button", "", "Clear checkpoints");
+        clear.onclick = async () => {
+          const ok = await confirmDialog("Clear separation checkpoints?",
+            "An interrupted separation can no longer be resumed. Finished stems and projects are untouched.",
+            "Clear checkpoints");
+          if (ok) await this.clearStorageDir("checkpoints",
+            "Checkpoints cleared — Resume is no longer offered for the interrupted separation.");
+        };
+        head.append(clear);
+      }
+      wrap.append(head);
+      for (const entry of cat.entries.filter((e) => e.bytes > 0)) {
+        wrap.append(this.storageEntryRow(cat.id, entry.path, entry.bytes));
+      }
+    }
+    if (report.caches.length) {
+      wrap.append(el("p", "meta",
+        `App caches: ${report.caches.map((c) => `${c.name} (${c.entries} files)`).join(", ")}. ` +
+        "Clearing forces the app shell and ONNX Runtime to download again; " +
+        "offline separation will not work until they are back."));
+      const clearCaches = el("button", "", "Clear app caches");
+      clearCaches.onclick = async () => {
+        const ok = await confirmDialog("Clear app caches?",
+          "The app shell and ONNX Runtime download again on next use. Models, songs and projects stay.",
+          "Clear caches");
+        if (!ok) return;
+        const deleted = await clearAppCaches();
+        this.status = `Cleared ${deleted} app cache${deleted === 1 ? "" : "s"} — ` +
+          "the next separation may re-download ONNX Runtime.";
+        this.addLog("settings", `app caches cleared (${deleted})`);
+        await this.refreshStorage();
+      };
+      wrap.append(clearCaches);
+    }
+    return wrap;
+  }
+
+  private storageEntryRow(
+    category: string, path: string, bytes: number,
+  ): HTMLElement {
+    const row = el("div", "row storage-entry");
+    const id = path.split("/").slice(1).join("/");
+    let label = path;
+    let onDelete: (() => Promise<void>) | null = null;
+    if (category === "models") {
+      const model = this.catalog.find((m) => m.id === id);
+      label = model?.name ?? id;
+      if (model) onDelete = async () => {
+        await this.store.deleteModel(model);
+        this.readyIds.delete(model.id);
+        this.status = `Deleted downloaded model ${model.name} (${sizeLabel(bytes)} freed). ` +
+          "It downloads again if you separate with it.";
+      };
+    } else if (category === "songs") {
+      const song = this.songs.find((x) => x.id === id);
+      label = song?.title ?? id;
+      if (song) onDelete = async () => {
+        await this.audioLibrary.delete(song.id);
+        this.songs = this.audioLibrary.list();
+        if (this.selectedSongId === song.id) {
+          this.selectedSongId = null;
+          this.source = null;
+        }
+        this.status = `Deleted saved song "${song.title}" (${sizeLabel(bytes)} freed).`;
+      };
+    } else if (category === "projects") {
+      const project = this.projects.find((x) => x.id === id);
+      label = project?.name ?? id;
+      if (project) onDelete = async () => {
+        await this.projectStore.delete(project.id);
+        this.projects = this.projectStore.list();
+        if (this.currentProjectId === project.id) this.currentProjectId = null;
+        this.status = `Deleted project "${project.name}" (${sizeLabel(bytes)} freed).`;
+      };
+    }
+    row.append(el("span", "meta", `${label} · ${sizeLabel(bytes)}`));
+    if (onDelete) {
+      const del = el("button", "", "Delete");
+      del.onclick = async () => {
+        const ok = await confirmDialog(`Delete ${label}?`,
+          `${sizeLabel(bytes)} is removed from this device. This cannot be undone.`,
+          "Delete");
+        if (!ok) return;
+        await onDelete!();
+        this.addLog("settings", `storage delete ${path} ${bytes}B`);
+        await this.refreshStorage();
+      };
+      row.append(del);
+    }
+    return row;
+  }
+
+  private async refreshStorage(): Promise<void> {
+    this.storageMeasuring = true;
+    this.render();
+    try {
+      this.storageReport = await measureStorage();
+      this.addLog("settings",
+        `storage measured total=${this.storageReport.totalBytes}B ` +
+        this.storageReport.categories.map((c) => `${c.id}=${c.bytes}`).join(" "));
+    } finally {
+      this.storageMeasuring = false;
+      this.render();
+    }
+  }
+
+  private async clearStorageDir(
+    name: "peaks" | "checkpoints", note: string,
+  ): Promise<void> {
+    if (name === "checkpoints") {
+      await clearCheckpoint();
+      this.checkpoint = null;
+    } else {
+      await clearOpfsDir(name);
+    }
+    this.status = note;
+    this.addLog("settings", `storage cleared ${name}`);
+    await this.refreshStorage();
+  }
+
   private settingsView(): HTMLElement {
     const section = el("section", "card");
     section.append(el("h2", "", "Settings"));
@@ -3081,6 +3453,9 @@ export class App {
           btn.onclick = () => { this.settings[key] = !this.settings[key]; saveSettings(this.settings); this.render(); };
           const row = el("div", "row"); row.append(btn); box.append(row);
         }
+      }},
+      { title: "Storage", keywords: "storage space delete models songs projects cache quota opfs free", build: (box) => {
+        box.append(this.storageView());
       }},
       { title: "Logs", keywords: "logs export copy clipboard debug sections", build: (box) => {
         box.append(el("p", "meta", "Choose sections, then copy or export. Logs stay on this device until you share them."));
