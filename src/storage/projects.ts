@@ -408,6 +408,36 @@ export class ProjectStore {
     };
   }
 
+  /** Roadmap #19 sync: raw stem files of a project (for ZIP upload). */
+  async readFiles(id: string): Promise<{ meta: ProjectMeta; files: { name: string; blob: Blob }[] }> {
+    const meta = this.list().find((p) => p.id === id);
+    if (!meta) throw new Error("That project is no longer in the list.");
+    const files: { name: string; blob: Blob }[] = [];
+    for (const stem of [...meta.stems, ...(meta.bStems ?? [])]) {
+      const blob = await this.backend.read(`${id}/${stem.file}`);
+      if (!blob) throw new Error(`Project stem "${stem.name}" is missing from storage.`);
+      files.push({ name: stem.file, blob });
+    }
+    return { meta, files };
+  }
+
+  /** Roadmap #19 sync: write downloaded stem files + index entry last. */
+  async importProject(
+    meta: ProjectMeta, files: { name: string; blob: Blob }[],
+  ): Promise<void> {
+    for (const file of files) {
+      await this.backend.write(`${meta.id}/${file.name}`, file.blob);
+    }
+    this.saveIndex(upsertProject(this.list(), meta));
+  }
+
+  /** Roadmap #19 sync: replace the metadata index with a merged one.
+   *  Metadata-only entries (stems not on this device) load with an
+   *  honest missing-stem error until their ZIP is pulled. */
+  replaceIndex(projects: ProjectMeta[]): void {
+    this.saveIndex([...projects].sort((a, b) => b.updatedAt - a.updatedAt));
+  }
+
   async delete(id: string): Promise<void> {
     await this.backend.removeDir(id);
     this.saveIndex(removeProject(this.list(), id));

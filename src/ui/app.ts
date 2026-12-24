@@ -63,7 +63,13 @@ import {
   loadBatchQueue, markBatchDone, markBatchFailed, markBatchProgress, markBatchRunning,
   newBatchItem, nextQueuedBatch, saveBatchQueue, type BatchItem, type BatchRoute,
 } from "../storage/batchQueue";
-import { createZipBlob, safeFileName } from "../audio/zip";
+import { createZipBlob, parseZip, safeFileName } from "../audio/zip";
+import {
+  applySyncSettings, buildSyncPayload, loadSyncState, loadWebDavConfig,
+  mergeSyncPayloads, parseSyncPayload, projectZipName, redactSecrets,
+  saveSyncState, saveWebDavConfig, WebDavClient,
+  type SyncPayload, type WebDavConfig,
+} from "../storage/sync";
 import { shareOrDownload } from "./shareExport";
 import { ensembleStems, type EnsembleResult } from "../audio/ensemble";
 import {
@@ -191,6 +197,10 @@ export class App {
   // Roadmap #18 storage manager (Settings): measured on demand.
   private storageReport: StorageReport | null = null;
   private storageMeasuring = false;
+  // Roadmap #19 cloud sync (BYOK WebDAV; password device-local only).
+  private webDav: WebDavConfig = loadWebDavConfig();
+  private syncBusy = false;
+  private syncNote = "";
   // Roadmap #7 music tools: detected key/BPM for the current song, a
   // global transpose offset (added to every stem's own pitch, so
   // per-stem offsets survive), and tempo (pitch-preserved render).
@@ -3738,6 +3748,236 @@ export class App {
     await this.refreshStorage();
   }
 
+  // ---------- Roadmap #19: cloud sync (BYOK WebDAV) + backup ----------
+  private localSyncPayload(now = Date.now()): SyncPayload {
+    return buildSyncPayload({
+      settings: this.settings,
+      activeModels: loadActiveModels(),
+      importedCsv: loadImportedCsv(),
+      projects: this.projectStore.list(),
+      appVersion: APP_VERSION,
+      deviceId: loadSyncState().deviceId,
+      now,
+    });
+  }
+
+  /** Persist a merged payload locally (settings, picks, CSV, projects). */
+  private applySyncPayload(payload: SyncPayload): void {
+    this.settings = applySyncSettings(this.settings, payload.settings);
+    saveSettings(this.settings);
+    for (const [task, modelId] of Object.entries(payload.activeModels)) {
+      setActiveModel(task, modelId);
+    }
+    if (payload.importedCsv !== null) saveImportedCsv(payload.importedCsv);
+    this.projectStore.replaceIndex(payload.projects);
+    this.projects = this.projectStore.list();
+  }
+
+  private syncFail(action: string, err: unknown): void {
+    const message = redactSecrets(
+      err instanceof Error ? err.message : String(err), this.webDav);
+    this.syncNote = `${action} failed: ${message}`;
+    this.status = this.syncNote;
+    this.addLog("settings", `sync ${action} failed: ${message}`);
+  }
+
+  private async syncTest(): Promise<void> {
+    this.syncBusy = true; this.render();
+    try {
+      this.syncNote = await new WebDavClient(this.webDav).testConnection();
+      this.addLog("settings", "sync test ok");
+    } catch (err) {
+      this.syncFail("Connection test", err);
+    } finally {
+      this.syncBusy = false; this.render();
+    }
+  }
+
+  /**
+   * Push = download remote, merge (keep-both on conflict), upload merged,
+   * apply merged locally. Pull = same merge, no upload. Neither ever
+   * silently overwrites the other side.
+   */
+  private async syncRun(direction: "push" | "pull"): Promise<void> {
+    this.syncBusy = true; this.render();
+    try {
+      const client = new WebDavClient(this.webDav);
+      const state = loadSyncState();
+      const local = this.localSyncPayload();
+      const remote = await client.downloadPayload();
+      const merged = remote
+        ? mergeSyncPayloads(local, remote, state.lastSyncAt)
+        : { payload: local, conflicts: [], projectsAdded: 0, projectsUpdated: 0, settingsFrom: "local" as const };
+      let zipNote = "";
+      if (direction === "push") {
+        await client.uploadPayload(merged.payload);
+        if (this.webDav.includeProjectZips) {
+          let uploaded = 0;
+          const skipped: string[] = [];
+          for (const project of merged.payload.projects) {
+            try {
+              const { meta, files } = await this.projectStore.readFiles(project.id);
+              const zip = await createZipBlob([
+                { name: "project.json", data: new TextEncoder().encode(JSON.stringify(meta, null, 2)) },
+                ...await Promise.all(files.map(async (f) => ({
+                  name: f.name, data: new Uint8Array(await f.blob.arrayBuffer()),
+                }))),
+              ]);
+              await client.putFile(projectZipName(project.id), zip);
+              uploaded++;
+            } catch { skipped.push(project.name); }
+          }
+          zipNote = ` Project ZIPs uploaded: ${uploaded}` +
+            (skipped.length ? ` (skipped, stems not on this device: ${skipped.join(", ")})` : "") + ".";
+        }
+      } else if (this.webDav.includeProjectZips) {
+        let downloaded = 0;
+        const missing: string[] = [];
+        for (const project of merged.payload.projects) {
+          const localFiles = await this.projectStore.readFiles(project.id).catch(() => null);
+          if (localFiles) continue;
+          const zip = await client.getFile(projectZipName(project.id));
+          if (!zip) { missing.push(project.name); continue; }
+          const entries = parseZip(new Uint8Array(await zip.arrayBuffer()));
+          const stemFiles = entries
+            .filter((e) => e.name !== "project.json")
+            .map((e) => ({ name: e.name.split("/").pop() ?? e.name, blob: new Blob([e.data as BlobPart]) }));
+          await this.projectStore.importProject(project, stemFiles);
+          downloaded++;
+        }
+        zipNote = ` Project ZIPs downloaded: ${downloaded}` +
+          (missing.length ? ` (no ZIP on server for: ${missing.join(", ")})` : "") + ".";
+      }
+      this.applySyncPayload(merged.payload);
+      saveSyncState({ ...state, lastSyncAt: Date.now() });
+      const conflictNote = merged.conflicts.length
+        ? ` Conflicts kept both ways: ${merged.conflicts.join(" ")}` : "";
+      this.syncNote =
+        `${direction === "push" ? "Pushed" : "Pulled"} sync file ` +
+        `(${merged.payload.projects.length} projects, settings from ${merged.settingsFrom}, ` +
+        `${merged.projectsAdded} added, ${merged.projectsUpdated} updated).${zipNote}${conflictNote}`;
+      this.status = this.syncNote;
+      this.addLog("settings",
+        `sync ${direction} ok projects=${merged.payload.projects.length} ` +
+        `added=${merged.projectsAdded} updated=${merged.projectsUpdated} ` +
+        `conflicts=${merged.conflicts.length} zips=${this.webDav.includeProjectZips}`);
+    } catch (err) {
+      this.syncFail(direction === "push" ? "Push" : "Pull", err);
+    } finally {
+      this.syncBusy = false; this.render();
+    }
+  }
+
+  private backupExport(): void {
+    // Same payload as sync: settings + picks + CSV + project metadata.
+    // The WebDAV password is not in it (never exported, by construction).
+    downloadBlob(
+      new Blob([JSON.stringify(this.localSyncPayload(), null, 2)],
+        { type: "application/json" }),
+      `out-of-pitch-backup-${new Date().toISOString().slice(0, 10)}.json`);
+    this.syncNote = "Backup exported (settings, model picks, imported CSV, " +
+      "project list). Project stem audio and the WebDAV password are not in it.";
+    this.addLog("settings", "backup exported");
+    this.render();
+  }
+
+  private async backupImport(file: File): Promise<void> {
+    try {
+      const remote = parseSyncPayload(await file.text());
+      const state = loadSyncState();
+      const merged = mergeSyncPayloads(this.localSyncPayload(), remote, state.lastSyncAt);
+      this.applySyncPayload(merged.payload);
+      this.syncNote = `Backup imported (${merged.payload.projects.length} projects, ` +
+        `settings from ${merged.settingsFrom}).` +
+        (merged.conflicts.length ? ` Conflicts: ${merged.conflicts.join(" ")}` : "") +
+        " Project stems are not in a backup file — pull project ZIPs via WebDAV or re-separate.";
+      this.status = this.syncNote;
+      this.addLog("settings", `backup imported projects=${merged.payload.projects.length}`);
+    } catch (err) {
+      this.syncFail("Backup import", err);
+    }
+    this.render();
+  }
+
+  private syncView(): HTMLElement {
+    const wrap = el("div", "sync-settings");
+    const state = loadSyncState();
+    wrap.append(el("p", "meta",
+      "Sync settings, model picks and your project list to your own WebDAV " +
+      "server (Nextcloud, ownCloud, NAS) — no account with us, nothing goes " +
+      "anywhere else. The password stays on this device: it is never synced, " +
+      "exported or logged. " +
+      (state.lastSyncAt
+        ? `Last sync: ${new Date(state.lastSyncAt).toLocaleString()}.`
+        : "Never synced from this device yet.")));
+    const url = el("input"); url.type = "url";
+    url.placeholder = "https://cloud.example.com/remote.php/dav/files/you/";
+    url.value = this.webDav.url;
+    url.setAttribute("aria-label", "WebDAV server URL");
+    url.onchange = () => {
+      this.webDav = { ...this.webDav, url: url.value.trim() };
+      saveWebDavConfig(this.webDav);
+    };
+    const urlLabel = el("label", "field", "WebDAV URL"); urlLabel.append(url); wrap.append(urlLabel);
+    const user = el("input"); user.type = "text"; user.value = this.webDav.username;
+    user.autocomplete = "username";
+    user.setAttribute("aria-label", "WebDAV username");
+    user.onchange = () => {
+      this.webDav = { ...this.webDav, username: user.value.trim() };
+      saveWebDavConfig(this.webDav);
+    };
+    const userLabel = el("label", "field", "Username"); userLabel.append(user); wrap.append(userLabel);
+    const pass = el("input"); pass.type = "password"; pass.value = this.webDav.password;
+    pass.autocomplete = "current-password";
+    pass.setAttribute("aria-label", "WebDAV password (stays on this device)");
+    pass.onchange = () => {
+      this.webDav = { ...this.webDav, password: pass.value };
+      saveWebDavConfig(this.webDav);
+    };
+    const passLabel = el("label", "field", "Password / app password (this device only)");
+    passLabel.append(pass); wrap.append(passLabel);
+    const zips = el("button", "", `Also sync project ZIPs (stem audio): ${this.webDav.includeProjectZips ? "on" : "off"}`);
+    zips.onclick = () => {
+      this.webDav = { ...this.webDav, includeProjectZips: !this.webDav.includeProjectZips };
+      saveWebDavConfig(this.webDav);
+      this.render();
+    };
+    wrap.append(zips);
+    wrap.append(el("p", "meta",
+      "Project ZIPs are ~42 MB per 4-stem song — off by default. " +
+      "Browser limit: your server must send CORS headers for this app " +
+      "(Allow-Origin, Allow-Methods incl. PROPFIND/PUT, Allow-Headers: " +
+      "Authorization) or the browser blocks sync before it starts; " +
+      "Nextcloud usually needs a CORS app or proxy headers. " +
+      "Conflicts are never overwritten silently: a project changed on " +
+      "both devices is kept as both copies."));
+    const row = el("div", "row");
+    const test = el("button", "", this.syncBusy ? "Working…" : "Test connection");
+    test.disabled = this.syncBusy;
+    test.onclick = () => void this.syncTest();
+    const push = el("button", "primary", "Push to server");
+    push.disabled = this.syncBusy;
+    push.onclick = () => void this.syncRun("push");
+    const pull = el("button", "", "Pull from server");
+    pull.disabled = this.syncBusy;
+    pull.onclick = () => void this.syncRun("pull");
+    row.append(test, push, pull);
+    wrap.append(row);
+    if (this.syncNote) wrap.append(el("p", "meta", this.syncNote));
+    const backupRow = el("div", "row");
+    const exportBtn = el("button", "", "Export backup file");
+    exportBtn.onclick = () => this.backupExport();
+    const importBtn = createFileButton({
+      label: "Import backup file…", accept: ".json,application/json",
+      onFile: (file) => void this.backupImport(file),
+    });
+    backupRow.append(exportBtn, importBtn);
+    wrap.append(el("p", "meta",
+      "Offline path: one backup file with settings + project list (no stem audio, no password)."));
+    wrap.append(backupRow);
+    return wrap;
+  }
+
   private settingsView(): HTMLElement {
     const section = el("section", "card");
     section.append(el("h2", "", "Settings"));
@@ -3894,6 +4134,9 @@ export class App {
           btn.onclick = () => { this.settings[key] = !this.settings[key]; saveSettings(this.settings); this.render(); };
           const row = el("div", "row"); row.append(btn); box.append(row);
         }
+      }},
+      { title: "Cloud sync & backup", keywords: "cloud sync webdav nextcloud backup export import password server devices", build: (box) => {
+        box.append(this.syncView());
       }},
       { title: "Storage", keywords: "storage space delete models songs projects cache quota opfs free", build: (box) => {
         box.append(this.storageView());
