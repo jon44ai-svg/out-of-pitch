@@ -52,6 +52,13 @@ import { computePeaks, loadCachedPeaks, saveCachedPeaks } from "../audio/peaks";
 import { createWaveform, updateWaveformPosition, updateWaveformRegion } from "./waveform";
 import { isNativeApp, platformWords } from "./platform";
 import { ProjectStore, type ProjectMeta } from "../storage/projects";
+import {
+  batchSummary, cancelAllBatch, cancelBatchItem, clearFinishedBatch, enqueueBatch,
+  loadBatchQueue, markBatchDone, markBatchFailed, markBatchProgress, markBatchRunning,
+  newBatchItem, nextQueuedBatch, saveBatchQueue, type BatchItem, type BatchRoute,
+} from "../storage/batchQueue";
+import { createZipBlob, safeFileName } from "../audio/zip";
+import { shareOrDownload } from "./shareExport";
 
 type View = "studio" | "songs" | "library" | "youtube" | "settings";
 
@@ -199,6 +206,13 @@ export class App {
   // Latest known progress, rendered by the 1 s heartbeat between the
   // engine's (possibly minutes-apart) segment callbacks.
   private progress = { label: "", fraction: null as number | null, segmentIndex: 0, segmentCount: 0 };
+  // Roadmap #11 batch queue: persisted metadata (survives reload;
+  // a running item restarts honestly), sequential processing, results
+  // auto-saved as projects. Selections are session state.
+  private batchItems: BatchItem[] = loadBatchQueue();
+  private batchRunning = false;
+  private batchModelId: string | null = null;
+  private batchRoute: BatchRoute = "auto";
   private stopHeartbeat: (() => void) | null = null;
 
   private startHeartbeat(label: string): void {
@@ -500,6 +514,11 @@ export class App {
       this.status = `Interrupted separation found: "${c.songTitle}" with ${c.modelName}, ` +
         `segment ${c.segmentIndex}/${c.segmentCount} done. Resume in Studio, or discard it there.`;
       this.addLog("separation", `checkpoint offered ${c.modelId} segment ${c.segmentIndex}/${c.segmentCount}`);
+    }
+    const queuedBatch = batchSummary(this.batchItems).queued;
+    if (queuedBatch && !this.checkpoint) {
+      this.status = `${queuedBatch} batch separation(s) queued from before — ` +
+        `start the queue in the Songs tab (plug in first for a long batch).`;
     }
     this.render();
     // Non-blocking: fresh APK/PWA storage defaults to local separation,
@@ -1031,17 +1050,17 @@ export class App {
 
   private async runSeparation(
     modelId: string,
-    opts: { resume?: CheckpointMeta } = {},
-  ): Promise<void> {
+    opts: { resume?: CheckpointMeta; route?: BatchRoute } = {},
+  ): Promise<boolean> {
     const model = this.catalog.find((m) => m.id === modelId);
-    if (!model || !this.source || !model.engine) return;
+    if (!model || !this.source || !model.engine) return false;
     // Bug #5: no re-entry guard — a second tap while separating started a
     // second engine and ORT threw "Session already started". One run at a
     // time, from the moment Separate is tapped (download phase included).
     if (this.separating || this.downloadingModel || this.downloadingAudio) {
       this.status = "Already busy — wait for the current separation/download to finish, or Cancel it first.";
       this.renderStatus();
-      return;
+      return false;
     }
     const source = this.source;
     // Bug #7: companion mode dead-ended SCNet on Android ("unsupported")
@@ -1057,9 +1076,18 @@ export class App {
     if (companionOnly && opts.resume) {
       this.status = `${model.name} runs on the companion and has no resumable checkpoint — tap Separate to run it there.`;
       this.renderStatus();
-      return;
+      return false;
     }
-    if ((companionOnly || this.settings.computeMode === "companion") && !opts.resume) {
+    // Roadmap #11: batch items pin a route; "auto" follows Settings.
+    const route = opts.route ?? "auto";
+    if (route === "local" && companionOnly) {
+      this.status = `${model.name} only runs on the companion — this batch item asked for this device, so it cannot run.`;
+      this.renderStatus();
+      return false;
+    }
+    const useCompanion = companionOnly || route === "companion" ||
+      (route === "auto" && this.settings.computeMode === "companion");
+    if (useCompanion && !opts.resume) {
       this.separating = true; this.render();
       // Roadmap #3b: Cancel must reach the companion job (kills the
       // child there), so the abort controller exists for this branch too.
@@ -1120,7 +1148,7 @@ export class App {
         await clearCheckpoint(); this.checkpoint = null;
         this.endHeartbeat();
         this.separating = false; this.render();
-        return;
+        return true;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         if (err instanceof CompanionJobCancelledError) {
@@ -1128,7 +1156,7 @@ export class App {
           this.status = `${model.name} separation cancelled on the companion.`;
           this.addLog("separation", `companion job cancelled ${model.name}`);
           this.separating = false; this.render();
-          return;
+          return false;
         }
         if (companionOnly) {
           // No local engine exists for this model: say so plainly, with
@@ -1138,15 +1166,15 @@ export class App {
             `Start/update it (phone: UPDATE=1 zsh ~/companion-termux.zsh), or ${this.words.localModelHint} to separate on this device.`;
           this.addLog("separation", `companion quality failed ${model.name}: ${message}`);
           this.separating = false; this.render();
-          return;
+          return false;
         }
         // Speed bundle: Spleeter always has a local engine, so a companion
         // Spleeter failure falls back with the reason shown, never dead-ends.
-        if (!isCompanionUnavailable(message) && model.engine !== "spleeter") {
+        if (route === "companion" || (!isCompanionUnavailable(message) && model.engine !== "spleeter")) {
           this.endHeartbeat();
           this.status = `Companion separation failed: ${message}`;
           this.separating = false; this.render();
-          return;
+          return false;
         }
         fallbackNote = `Companion cannot separate here (${message}) Separating on this device instead. `;
         this.addLog("separation", `companion unavailable, local fallback ${model.name}: ${message}`);
@@ -1157,9 +1185,10 @@ export class App {
     this.render();
     let engine;
     let cancelled = false;
+    let separatedOk = false;
     try {
       this.startHeartbeat(fallbackNote + `Preparing ${model.name}…`);
-      if (!(await this.ensureDownloaded(model))) return;
+      if (!(await this.ensureDownloaded(model))) return false;
       setActiveModel("separation", model.id);
       this.abort = new AbortController();
       // Accurate phases: only claim a first-run ONNX Runtime download
@@ -1276,6 +1305,7 @@ export class App {
         this.currentProjectId = null;
         this.projectNameDraft = null;
       if (this.player.state !== "playing") void this.player.setMode("stems");
+      separatedOk = true;
       this.status = `Stems ready: ${stems.map((s) => stemLabel(s.name)).join(", ")}. Pitch each one below.`;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1297,6 +1327,7 @@ export class App {
       this.separatingModelId = null;
       this.render();
     }
+    return separatedOk;
   }
 
 
@@ -1468,7 +1499,13 @@ export class App {
         state.stem.sampleRate,
         `${state.stem.name}${state.semitones ? `_${state.semitones}st` : ""}`);
       if (state.detached) row.classList.add("detached");
-      row.append(el("label", "", "pitch"), pitch, pitchLabel, el("label", "", "gain"), gain, mute, solo, detach, reset, exportStem);
+      const shareStem = el("button", "", "Share");
+      shareStem.title = "Share this stem as WAV (download if sharing is unavailable)";
+      shareStem.onclick = () => void this.sharePcm(
+        applyMixOffline(this.renderStem(state), this.stemMix(state), state.gain, state.stem.sampleRate),
+        state.stem.sampleRate,
+        `${safeFileName(this.source?.title ?? "song")} - ${state.stem.name}`);
+      row.append(el("label", "", "pitch"), pitch, pitchLabel, el("label", "", "gain"), gain, mute, solo, detach, reset, exportStem, shareStem);
       // Roadmap #12 second row: pan + 3-band EQ, live while playing.
       const mixRow = el("div", "stem-mix-row");
       const pan = el("input");
@@ -1562,7 +1599,23 @@ export class App {
       } catch { this.status = "Preset import failed: not a valid preset JSON."; }
       this.render();
     }});
-    controls.append(resetAll, exportMix, presetOut, presetIn);
+    const shareMix = el("button", "", "Share mix");
+    shareMix.onclick = () => {
+      const anySolo = this.stems.some((state) => state.solo);
+      const audible = this.stems.filter((state) => isAudible(state, anySolo));
+      const mix = mixDown(
+        audible.map((state) => ({
+          pcm: this.renderStem(state), mix: this.stemMix(state), gain: state.gain,
+        })),
+        this.stems[0].stem.sampleRate,
+      );
+      void this.sharePcm(mix, this.stems[0].stem.sampleRate,
+        `${safeFileName(this.source?.title ?? "song")} - mix`);
+    };
+    const zipExport = el("button", "primary", "ZIP: mix + stems");
+    zipExport.title = "One ZIP with the mix, every stem (WAV) and project.json — shared or downloaded";
+    zipExport.onclick = () => void this.exportCurrentZip();
+    controls.append(resetAll, exportMix, shareMix, zipExport, presetOut, presetIn);
     wrap.append(controls);
     wrap.append(this.projectSaveRow());
     return wrap;
@@ -1951,6 +2004,411 @@ export class App {
   }
 
   // ---------- Songs (audio library, separate from Models) ----------
+  // ---------- Roadmap #11: batch separation queue ----------
+  private setBatch(items: BatchItem[]): void {
+    this.batchItems = items;
+    saveBatchQueue(items);
+  }
+
+  private batchModel(): AudioModel | undefined {
+    const chosen = this.catalog.find((m) => m.id === this.batchModelId);
+    if (chosen && isSelectableSeparation(chosen)) return chosen;
+    return this.activeModel("separation");
+  }
+
+  private enqueueSong(song: SavedSong): void {
+    const model = this.batchModel();
+    if (!model) {
+      this.status = "No separation model is available to queue with.";
+      this.renderStatus();
+      return;
+    }
+    const before = this.batchItems.length;
+    this.setBatch(enqueueBatch(this.batchItems, newBatchItem({
+      songId: song.id, songTitle: song.title,
+      modelId: model.id, modelName: model.name, route: this.batchRoute,
+    })));
+    this.status = this.batchItems.length > before
+      ? `Queued "${song.title}" for ${model.name} (${this.batchRouteLabel(this.batchRoute)}). ` +
+        `Start the queue below when ready — plug in for a long batch.`
+      : `"${song.title}" is already queued for ${model.name} (${this.batchRouteLabel(this.batchRoute)}).`;
+    this.addLog("separation", `batch enqueue "${song.title}" ${model.id} route=${this.batchRoute}`);
+    this.render();
+  }
+
+  private batchRouteLabel(route: BatchRoute): string {
+    return route === "companion" ? "companion"
+      : route === "local" ? "this device" : "auto (Settings route)";
+  }
+
+  private cancelBatch(id: string): void {
+    const item = this.batchItems.find((x) => x.id === id);
+    this.setBatch(cancelBatchItem(this.batchItems, id));
+    if (item?.status === "running") this.abort?.abort();
+    this.status = item ? `Batch item "${item.songTitle}" cancelled.` : "Batch item cancelled.";
+    this.render();
+  }
+
+  /**
+   * Sequential batch runner: one separation at a time through the same
+   * runSeparation path as Studio (companion job API / worker / local
+   * per item route), each success auto-saved as a project. A failure
+   * marks that item and the queue moves on; cancel stops the running
+   * item via the shared abort controller.
+   */
+  private async processBatch(): Promise<void> {
+    if (this.batchRunning) return;
+    if (this.separating || this.downloadingModel || this.downloadingAudio) {
+      this.status = "A separation/download is already running — start the batch queue when it finishes.";
+      this.renderStatus();
+      return;
+    }
+    this.batchRunning = true;
+    let processed = 0;
+    try {
+      for (;;) {
+        const item = nextQueuedBatch(this.batchItems);
+        if (!item) break;
+        processed++;
+        const song = this.songs.find((x) => x.id === item.songId);
+        const model = this.catalog.find((m) => m.id === item.modelId);
+        if (!song) {
+          this.setBatch(markBatchFailed(this.batchItems, item.id,
+            "song is no longer in Saved songs — upload it again"));
+          continue;
+        }
+        if (!model || !isSelectableSeparation(model)) {
+          this.setBatch(markBatchFailed(this.batchItems, item.id,
+            `model ${item.modelName} is not available to separate with`));
+          continue;
+        }
+        this.setBatch(markBatchRunning(this.batchItems, item.id));
+        this.status = `Batch: separating "${item.songTitle}" with ${item.modelName} ` +
+          `(${this.batchRouteLabel(item.route)})…`;
+        this.addLog("separation", `batch start "${item.songTitle}" ${item.modelId} route=${item.route}`);
+        this.render();
+        if (!(await this.loadSong(song, { keepStems: false, quiet: true }))) {
+          this.setBatch(markBatchFailed(this.batchItems, item.id,
+            "could not load/decode the saved song audio"));
+          this.render();
+          continue;
+        }
+        // Mirror live progress into the queue row (percent when known).
+        let lastShown = -1;
+        const poll = setInterval(() => {
+          const fraction = this.progress.fraction;
+          this.setBatch(markBatchProgress(this.batchItems, item.id, fraction));
+          const shown = fraction === null ? -1 : Math.floor(fraction * 100);
+          if (shown !== lastShown && this.view === "songs") {
+            lastShown = shown;
+            this.render();
+          }
+        }, 1000);
+        let ok = false;
+        try {
+          ok = await this.runSeparation(item.modelId, { route: item.route });
+        } finally {
+          clearInterval(poll);
+        }
+        const current = this.batchItems.find((x) => x.id === item.id);
+        if (current?.status === "cancelled") {
+          this.addLog("separation", `batch cancelled "${item.songTitle}"`);
+          this.render();
+          continue;
+        }
+        if (!ok || !this.stems.length) {
+          this.setBatch(markBatchFailed(this.batchItems, item.id,
+            this.status.replace(/^Separation failed: /, "") || "separation failed"));
+          this.addLog("errors", `batch failed "${item.songTitle}": ${this.status}`);
+          this.render();
+          continue;
+        }
+        // Auto-save as a project so batch results survive reopening.
+        let projectId: string | null = null;
+        if (this.projectStore.persistent) {
+          try {
+            const meta = await this.projectStore.save({
+              name: item.songTitle,
+              songId: song.id,
+              songTitle: item.songTitle,
+              modelId: model.id,
+              modelName: model.name,
+              sampleRate: this.stems[0].stem.sampleRate,
+              durationSec: this.source?.durationSec ??
+                this.stems[0].stem.pcm.length / 2 / this.stems[0].stem.sampleRate,
+              stems: this.stems.map((st) => ({
+                name: st.stem.name, pcm: st.stem.pcm, semitones: st.semitones,
+                gain: st.gain, muted: st.muted, detached: st.detached,
+                pan: st.pan, eq: st.eq, solo: st.solo,
+              })),
+              loopRegion: null,
+              musicTools: null,
+              appVersion: APP_VERSION,
+            });
+            projectId = meta.id;
+            this.currentProjectId = meta.id;
+            this.projects = this.projectStore.list();
+          } catch (err) {
+            this.addLog("errors",
+              `batch project auto-save failed "${item.songTitle}": ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        this.setBatch(markBatchDone(this.batchItems, item.id, projectId));
+        this.addLog("separation",
+          `batch done "${item.songTitle}" project=${projectId ?? "none"}`);
+        this.render();
+      }
+    } finally {
+      this.batchRunning = false;
+      if (processed) {
+        const summary = batchSummary(this.batchItems);
+        this.status = `Batch queue finished: ${summary.done} done, ${summary.failed} failed, ` +
+          `${summary.cancelled} cancelled. Results are saved as projects below.`;
+      }
+      this.render();
+    }
+  }
+
+  private batchSection(): HTMLElement {
+    const box = el("div", "batch-queue");
+    box.append(el("h3", "", "Batch separation queue"));
+    const summary = batchSummary(this.batchItems);
+    box.append(el("p", "meta",
+      "Queue songs, pick a model and where it runs, then start — items separate one at a time " +
+      "and each result is saved as a project automatically. The queue survives reopening " +
+      "(an interrupted item restarts). Plug in / keep battery up for a long batch; " +
+      "separation is the heaviest thing this app does."));
+    const model = this.batchModel();
+    const controls = el("div", "row");
+    controls.append(createPicker({
+      ariaLabel: "Batch separation model",
+      value: model?.id ?? "",
+      placeholder: "Batch model",
+      disabled: this.batchRunning,
+      options: this.catalog
+        .filter((m) => m.task === "separation" && isSelectableSeparation(m))
+        .map((m) => ({
+          value: m.id,
+          label: m.name,
+          hint: isCompanionModel(m) ? "companion only" : modelSizeLabel(m),
+        })),
+      onChange: (value) => { this.batchModelId = value; this.render(); },
+    }));
+    controls.append(createPicker({
+      ariaLabel: "Batch route",
+      value: this.batchRoute,
+      placeholder: "Where it runs",
+      disabled: this.batchRunning,
+      options: [
+        { value: "auto", label: "Auto (Settings route)" },
+        { value: "companion", label: "Companion" },
+        { value: "local", label: "This device" },
+      ],
+      onChange: (value) => { this.batchRoute = value as BatchRoute; this.render(); },
+    }));
+    box.append(controls);
+    const actions = el("div", "row");
+    const queueAll = el("button", "", `Queue all ${this.songs.length} songs`);
+    queueAll.disabled = !this.songs.length || !model;
+    queueAll.onclick = () => { for (const song of this.songs) this.enqueueSong(song); };
+    const start = el("button", "primary",
+      this.batchRunning ? "Batch running…" : `Start queue (${summary.queued})`);
+    start.disabled = this.batchRunning || this.separating || !summary.queued;
+    start.onclick = () => void this.processBatch();
+    const cancelAll = el("button", "", "Cancel all");
+    cancelAll.disabled = !summary.queued && !summary.running;
+    cancelAll.onclick = () => {
+      const wasRunning = summary.running > 0;
+      this.setBatch(cancelAllBatch(this.batchItems));
+      if (wasRunning) this.abort?.abort();
+      this.status = "Batch queue cancelled.";
+      this.render();
+    };
+    const clear = el("button", "", "Clear finished");
+    clear.disabled = !(summary.done || summary.failed || summary.cancelled);
+    clear.onclick = () => { this.setBatch(clearFinishedBatch(this.batchItems)); this.render(); };
+    actions.append(queueAll, start, cancelAll, clear);
+    box.append(actions);
+    if (!this.batchItems.length) {
+      box.append(el("p", "meta", "Queue is empty — tap Queue on a song above, or Queue all songs."));
+      return box;
+    }
+    const list = el("div", "model-list");
+    for (const item of this.batchItems) {
+      const card = el("div", "model-card");
+      const percent = item.status === "running"
+        ? item.fraction !== null ? ` · ${Math.round(item.fraction * 100)}%` : " · working…"
+        : "";
+      card.append(el("h4", "", item.songTitle),
+        el("p", "meta",
+          `${item.status}${percent} · ${item.modelName} · ${this.batchRouteLabel(item.route)}` +
+          (item.note ? ` · ${item.note}` : "") +
+          (item.projectId ? " · saved as project" : "")));
+      const row = el("div", "row");
+      if (item.status === "queued" || item.status === "running") {
+        const cancel = el("button", "", "Cancel item");
+        cancel.onclick = () => this.cancelBatch(item.id);
+        row.append(cancel);
+      }
+      if (item.status === "done" && item.projectId) {
+        const project = this.projects.find((x) => x.id === item.projectId);
+        if (project) {
+          const load = el("button", "primary", "Load project");
+          load.disabled = this.separating;
+          load.onclick = () => void this.loadProject(project);
+          row.append(load);
+        }
+      }
+      if (item.status === "failed" || item.status === "cancelled") {
+        const retry = el("button", "", "Re-queue");
+        retry.onclick = () => {
+          const song = this.songs.find((x) => x.id === item.songId);
+          if (song) {
+            this.batchModelId = item.modelId;
+            this.batchRoute = item.route;
+            this.enqueueSong(song);
+          } else {
+            this.status = `"${item.songTitle}" is no longer in Saved songs.`;
+            this.renderStatus();
+          }
+        };
+        row.append(retry);
+      }
+      if (row.children.length) card.append(row);
+      list.append(card);
+    }
+    box.append(list);
+    return box;
+  }
+
+  // ---------- Roadmap #14: ZIP + share export ----------
+  /** Share one WAV via the share sheet, download when unavailable. */
+  private async sharePcm(pcm: Float32Array, sampleRate: number, name: string): Promise<void> {
+    const result = await shareOrDownload(
+      encodeWav(pcm, sampleRate), `${safeFileName(name)}.wav`, { title: name });
+    this.status = result.status;
+    this.addLog("app", `share export ${name} via=${result.via}`);
+    this.renderStatus();
+  }
+
+  private projectJson(meta: {
+    name: string; songTitle: string; modelId: string; modelName: string;
+    sampleRate: number; durationSec: number; transpose: number; tempo: number;
+    stems: { name: string; semitones: number; gain: number; muted: boolean;
+      detached: boolean; pan: number; eq: StemEq; solo: boolean }[];
+  }): Blob {
+    return new Blob([JSON.stringify({
+      app: "out-of-pitch", schema: 1, exportedAt: new Date().toISOString(),
+      appVersion: APP_VERSION, ...meta,
+      files: ["mix.wav", ...meta.stems.map((x) => `stems/${safeFileName(x.name)}.wav`)],
+    }, null, 2)], { type: "application/json" });
+  }
+
+  /** ZIP of the current Studio stems: mix + rendered stems + project.json. */
+  private async exportCurrentZip(): Promise<void> {
+    if (!this.stems.length) return;
+    const name = safeFileName(this.source?.title ?? this.stemsModel?.name ?? "out-of-pitch");
+    this.status = `Building ZIP for "${name}" (mix + ${this.stems.length} stems)…`;
+    this.renderStatus();
+    try {
+      const sampleRate = this.stems[0].stem.sampleRate;
+      const anySolo = this.stems.some((state) => state.solo);
+      const audible = this.stems.filter((state) => isAudible(state, anySolo));
+      const mix = mixDown(
+        audible.map((state) => ({
+          pcm: this.renderStem(state), mix: this.stemMix(state), gain: state.gain,
+        })), sampleRate);
+      const zip = await createZipBlob([
+        { name: "mix.wav", data: encodeWav(mix, sampleRate) },
+        ...this.stems.map((state) => ({
+          name: `stems/${safeFileName(state.stem.name)}.wav`,
+          data: encodeWav(
+            applyMixOffline(this.renderStem(state), this.stemMix(state), state.gain, sampleRate),
+            sampleRate),
+        })),
+        {
+          name: "project.json",
+          data: this.projectJson({
+            name, songTitle: this.source?.title ?? name,
+            modelId: this.stemsModel?.id ?? "unknown",
+            modelName: this.stemsModel?.name ?? "Unknown model",
+            sampleRate,
+            durationSec: this.source?.durationSec ??
+              this.stems[0].stem.pcm.length / 2 / sampleRate,
+            transpose: this.transpose, tempo: this.tempo,
+            stems: this.stems.map((st) => ({
+              name: st.stem.name, semitones: st.semitones, gain: st.gain,
+              muted: st.muted, detached: st.detached,
+              pan: st.pan, eq: st.eq, solo: st.solo,
+            })),
+          }),
+        },
+      ]);
+      const result = await shareOrDownload(zip, `${name} - stems.zip`, { title: `${name} stems` });
+      this.status = `${result.status} (${sizeLabel(zip.size)}, mix + ${this.stems.length} stems + project.json)`;
+      this.addLog("app", `zip export current ${name} ${zip.size}B via=${result.via}`);
+    } catch (err) {
+      this.status = `ZIP export failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.addLog("errors", `zip export failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    this.renderStatus();
+  }
+
+  /** ZIP of a saved project without disturbing the Studio state. */
+  private async exportProjectZip(meta: ProjectMeta): Promise<void> {
+    this.status = `Building ZIP for project "${meta.name}"…`;
+    this.renderStatus();
+    try {
+      const { stems } = await this.projectStore.load(meta.id);
+      const anySolo = stems.some((state) => state.solo);
+      const audible = stems.filter((state) => isAudible(state, anySolo));
+      const transpose = meta.musicTools?.transpose ?? 0;
+      const render = (state: (typeof stems)[number]) => {
+        const effective = state.semitones + transpose;
+        return effective === 0 ? state.stem.pcm : pitchShiftStereo(state.stem.pcm, effective);
+      };
+      const mix = mixDown(
+        audible.map((state) => ({
+          pcm: render(state),
+          mix: { pan: state.pan, eq: state.eq, solo: state.solo },
+          gain: state.gain,
+        })), meta.sampleRate);
+      const zip = await createZipBlob([
+        { name: "mix.wav", data: encodeWav(mix, meta.sampleRate) },
+        ...stems.map((state) => ({
+          name: `stems/${safeFileName(state.stem.name)}.wav`,
+          data: encodeWav(
+            applyMixOffline(render(state),
+              { pan: state.pan, eq: state.eq, solo: state.solo },
+              state.gain, meta.sampleRate),
+            meta.sampleRate),
+        })),
+        {
+          name: "project.json",
+          data: this.projectJson({
+            name: meta.name, songTitle: meta.songTitle,
+            modelId: meta.modelId, modelName: meta.modelName,
+            sampleRate: meta.sampleRate, durationSec: meta.durationSec,
+            transpose, tempo: meta.musicTools?.tempo ?? 1,
+            stems: stems.map((st) => ({
+              name: st.stem.name, semitones: st.semitones, gain: st.gain,
+              muted: st.muted, detached: st.detached,
+              pan: st.pan, eq: st.eq, solo: st.solo,
+            })),
+          }),
+        },
+      ]);
+      const result = await shareOrDownload(
+        zip, `${safeFileName(meta.name)} - stems.zip`, { title: `${meta.name} stems` });
+      this.status = `${result.status} (${sizeLabel(zip.size)}, mix + ${stems.length} stems + project.json)`;
+      this.addLog("app", `zip export project ${meta.id} ${zip.size}B via=${result.via}`);
+    } catch (err) {
+      this.status = `ZIP export failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.addLog("errors", `zip project export failed ${meta.id}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    this.renderStatus();
+  }
+
   private songsView(): HTMLElement {
     const section = el("section", "card");
     section.append(el("h2", "", "Audio library"));
@@ -1968,14 +2426,18 @@ export class App {
         preview.onclick = () => void this.previewSong(song);
         const use = el("button", "primary", "Use in Studio");
         use.onclick = async () => { await this.loadSong(song, { keepStems: false }); this.view = "studio"; this.render(); };
+        const queue = el("button", "", "Queue");
+        queue.title = "Add to the batch separation queue below";
+        queue.onclick = () => this.enqueueSong(song);
         const del = el("button", "", "Delete");
         del.onclick = async () => { await this.audioLibrary.delete(song.id); this.songs = this.audioLibrary.list(); this.render(); };
-        row.append(preview, use, del); card.append(row); list.append(card);
+        row.append(preview, use, queue, del); card.append(row); list.append(card);
       }
       if (!list.children.length) list.append(el("p", "meta", "No songs match."));
     };
     search.oninput = draw; draw();
     section.append(search, list);
+    section.append(this.batchSection());
     section.append(this.projectsSection());
     return section;
   }
@@ -2003,10 +2465,14 @@ export class App {
       const load = el("button", "primary", "Load project");
       load.disabled = this.separating;
       load.onclick = () => void this.loadProject(project);
+      const zip = el("button", "", "ZIP");
+      zip.title = "Share/download this project as ZIP (mix + stems + project.json)";
+      zip.disabled = this.separating;
+      zip.onclick = () => void this.exportProjectZip(project);
       const del = el("button", "", "Delete");
       del.disabled = this.separating;
       del.onclick = () => void this.deleteProject(project);
-      row.append(load, del);
+      row.append(load, zip, del);
       card.append(row);
       list.append(card);
     }

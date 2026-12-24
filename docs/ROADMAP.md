@@ -20,10 +20,10 @@ Releases as `out-of-pitch-v<version>.apk`).
 | 8 | MDX variants + KARA_2 | **Shipped v0.7.23** — parameterised MDX engine (n_fft/dim_f/dim_t/compensate/primary+residual stems): Inst HQ 3 instrumental-first (6144/3072, 66,759,214 B), Kim Vocal 2 clean vocals (7680/3072), KARA 2 lead/backing vocals (5120/2048, 52,786,726 B); all sha256-pinned + graph-smoked, browser worker + companion-native (mdx_separate.py, no torch), picker grouped by purpose. Inst_Main/MDX23C cut (unverified compensate / no ONNX). Kim/KARA no per-file license: download-on-demand + credit |
 | 9 | Real-time pitch preview | **Shipped v0.7.25** — fast OLA granular preview window (12 s around playhead, 60 ms debounce, crossfade swap, windows chain) while dragging; full phase-vocoder render in a dedicated worker crossfades in when ready; honest fast-preview status |
 | 10 | Rubber Band pitch | Replace phase vocoder; GPL/commercial license decision required |
-| 11 | Batch queue | Queue multiple songs/models, progress + ETA per item |
+| 11 | Batch queue | **Shipped v0.7.26** — Songs tab queue (per-song Queue / Queue all, model + route auto/companion/this-device pickers), sequential processing through companion job API / worker / local, per-item queued/running %/done/failed+reason, cancel item/all, results auto-saved as projects, queue metadata persisted (interrupted item restarts honestly), plugged-in note |
 | 12 | Solo/pan/EQ mixer | **Shipped v0.7.25** — per-stem solo (was missing), pan (StereoPanner, equal-power, center unity) + 3-band EQ (200 Hz/1 kHz/4 kHz biquads ±12 dB), live node-param updates while playing, export mix/stem includes pan/EQ/gain via offline DSP, persisted in projects + presets |
 | 13 | Model A/B + ensemble | Compare models on the same song; ensemble/average stems |
-| 14 | ZIP/share export | All stems + mix as one ZIP, Android share sheet |
+| 14 | ZIP/share export | **Shipped v0.7.26** — store-method ZIP writer (CRC32, no dep): mix.wav + stems/*.wav (pitch/gain/pan/EQ applied) + project.json, from Studio mixer and per saved project; Web Share file when available, download fallback; Share buttons for single stem + mix WAV |
 | 15 | Lyrics karaoke | Synced lyrics over the vocal stem |
 | 16 | Voice conversion | RVC / Seed-VC tier (companion; license flags apply) |
 | 17 | Cleanup models | Denoise / de-reverb / declip models in the catalog |
