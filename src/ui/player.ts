@@ -17,9 +17,20 @@ export type PreviewMode = "original" | "stems";
 
 /** One playable layer: interleaved stereo PCM + gain. */
 export interface PlayerTrack {
+  /** Stable id (stem name) so a track can be swapped live (roadmap #9). */
+  id?: string;
   pcm: Float32Array;
   sampleRate: number;
   gain: number;
+  /** Roadmap #12: stereo pan -1..1 and 3-band EQ dB (native nodes). */
+  pan?: number;
+  eq?: { low: number; mid: number; high: number };
+  /**
+   * Song-second where this PCM starts (preview windows, roadmap #9).
+   * 0/undefined = full-song buffer. A window track that ends before the
+   * song does fires onTrackWindowEnd so the app can chain the next one.
+   */
+  startOffsetSec?: number;
   /**
    * Buffer seconds per song second (roadmap #7 tempo). 1 = normal PCM
    * (tempo then varispeeds via playbackRate); 1/rate = PCM already
@@ -38,8 +49,26 @@ export interface BufferSourceLike {
   start(when?: number, offset?: number, duration?: number): void;
   stop(): void;
 }
+export interface AudioParamLike {
+  value: number;
+  setValueAtTime?(value: number, time: number): void;
+  linearRampToValueAtTime?(value: number, time: number): void;
+  setTargetAtTime?(value: number, time: number, timeConstant: number): void;
+  cancelScheduledValues?(time: number): void;
+}
 export interface GainLike {
-  gain: { value: number };
+  gain: AudioParamLike;
+  connect(node: unknown): unknown;
+}
+export interface PannerLike {
+  pan: AudioParamLike;
+  connect(node: unknown): unknown;
+}
+export interface BiquadLike {
+  type: string;
+  frequency: AudioParamLike;
+  Q: AudioParamLike;
+  gain: AudioParamLike;
   connect(node: unknown): unknown;
 }
 export interface AudioContextLike {
@@ -51,6 +80,8 @@ export interface AudioContextLike {
   };
   createBufferSource(): BufferSourceLike;
   createGain(): GainLike;
+  createStereoPanner?(): PannerLike;
+  createBiquadFilter?(): BiquadLike;
 }
 
 export interface PlayerDeps {
@@ -64,7 +95,24 @@ export interface PlayerDeps {
   onTick?: () => void;
   /** Fired when a seek outside the loop region clears it (UI status). */
   onLoopRegionCleared?: () => void;
+  /** A preview-window track ran out before the song ended (roadmap #9):
+   *  app chains the next window / full render via replaceTrack. */
+  onTrackWindowEnd?: (id: string) => void;
 }
+
+interface TrackNodes {
+  source: BufferSourceLike;
+  gainNode: GainLike;
+  panNode: PannerLike | null;
+  eqNodes: BiquadLike[];
+  track: PlayerTrack;
+}
+
+const EQ_NODE_BANDS = [
+  { key: "low", type: "lowshelf", frequency: 200, q: 0.707 },
+  { key: "mid", type: "peaking", frequency: 1000, q: 0.9 },
+  { key: "high", type: "highshelf", frequency: 4000, q: 0.707 },
+] as const;
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
@@ -83,6 +131,7 @@ export class PlayerEngine {
   private deps: PlayerDeps;
   private ctx: AudioContextLike | null = null;
   private sources: BufferSourceLike[] = [];
+  private trackNodes = new Map<string, TrackNodes>();
   private offsetSec = 0;
   private startedAtCtx = 0;
   // Bumped on every (re)start/stop so a stale source's onended (fired by
@@ -242,6 +291,157 @@ export class PlayerEngine {
     if (this.state === "playing") await this.startAt(this.positionSec());
   }
 
+  /**
+   * Live gain/pan/EQ update for one playing track (roadmap #12): node
+   * params move with a short smoothing ramp, no source restart, so
+   * dragging those sliders is instant and click-free. No-op when the
+   * track is not currently playing (next start picks values up).
+   */
+  updateMix(id: string, mix: { gain?: number; pan?: number; eq?: { low: number; mid: number; high: number } }): void {
+    const nodes = this.trackNodes.get(id);
+    if (!nodes || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    const smooth = (param: AudioParamLike, value: number) => {
+      if (param.setTargetAtTime) param.setTargetAtTime(value, now, 0.03);
+      else param.value = value;
+    };
+    if (mix.gain !== undefined) {
+      nodes.track.gain = mix.gain;
+      smooth(nodes.gainNode.gain, mix.gain * (nodes.panNode ? Math.SQRT2 : 1));
+    }
+    if (mix.pan !== undefined && nodes.panNode) {
+      nodes.track.pan = mix.pan;
+      smooth(nodes.panNode.pan, clamp(mix.pan, -1, 1));
+    }
+    if (mix.eq) {
+      nodes.track.eq = mix.eq;
+      EQ_NODE_BANDS.forEach((band, i) => {
+        const node = nodes.eqNodes[i];
+        if (node) smooth(node.gain, clamp(mix.eq![band.key], -12, 12));
+      });
+    }
+  }
+
+  /**
+   * Swap one playing track's PCM at the current position with a short
+   * crossfade (roadmap #9 fast pitch preview -> full render). Other
+   * tracks keep playing untouched; the clock does not move. The new
+   * track may be a preview window (startOffsetSec) or a full buffer.
+   * Returns false when not playing that track (caller falls back to
+   * refresh/next start).
+   */
+  replaceTrack(track: PlayerTrack, crossfadeMs = 40): boolean {
+    if (this.state !== "playing" || !this.ctx || !track.id) return false;
+    const old = this.trackNodes.get(track.id);
+    if (!old) return false;
+    const pos = this.positionSec();
+    const generation = this.generation;
+    const startAt = this.ctx.currentTime + 0.02;
+    const fadeSec = Math.max(0.01, crossfadeMs / 1000);
+    // Fade the old source out, then stop it; its onended is detached
+    // first so it cannot trigger loop/window-end handling.
+    old.source.onended = null;
+    const oldGain = old.gainNode.gain;
+    if (oldGain.setValueAtTime && oldGain.linearRampToValueAtTime) {
+      oldGain.cancelScheduledValues?.(startAt);
+      oldGain.setValueAtTime(oldGain.value, startAt);
+      oldGain.linearRampToValueAtTime(0, startAt + fadeSec);
+    }
+    try {
+      // stop(when) is not in the structural type; plain stop after the
+      // fade via a timer keeps fake contexts honest too.
+      setTimeout(() => { try { old.source.stop(); } catch { /* done */ } }, crossfadeMs + 60);
+    } catch { /* already stopped */ }
+    this.sources = this.sources.filter((s) => s !== old.source);
+    const nodes = this.startTrack(track, pos, startAt, generation, fadeSec);
+    if (!nodes) return false;
+    this.trackNodes.set(track.id, nodes);
+    return true;
+  }
+
+  /** Build source -> EQ -> pan -> gain -> destination and start it. */
+  private startTrack(
+    track: PlayerTrack,
+    offsetSec: number,
+    startAt: number,
+    generation: number,
+    fadeInSec = 0,
+  ): TrackNodes | null {
+    if (!this.ctx) return null;
+    const frames = Math.floor(track.pcm.length / 2);
+    if (!frames) return null;
+    const bufferScale = track.bufferScale ?? 1;
+    const node = this.ctx.createBufferSource();
+    node.buffer = this.bufferFor(track, frames);
+    if (node.playbackRate) node.playbackRate.value = this.rate * bufferScale;
+    // Chain: source -> EQ bands -> pan -> gain -> destination. Pan/EQ
+    // nodes only when the context supports them (fake contexts in
+    // tests may not); center pan gets sqrt(2) makeup so it is unity,
+    // matching the offline export law.
+    let head: { connect(node: unknown): unknown } = node;
+    const eqNodes: BiquadLike[] = [];
+    if (track.eq && this.ctx.createBiquadFilter) {
+      for (const band of EQ_NODE_BANDS) {
+        const filter = this.ctx.createBiquadFilter();
+        filter.type = band.type;
+        filter.frequency.value = band.frequency;
+        filter.Q.value = band.q;
+        filter.gain.value = clamp(track.eq[band.key], -12, 12);
+        head.connect(filter);
+        head = filter;
+        eqNodes.push(filter);
+      }
+    }
+    let panNode: PannerLike | null = null;
+    if (track.pan !== undefined && this.ctx.createStereoPanner) {
+      panNode = this.ctx.createStereoPanner();
+      panNode.pan.value = clamp(track.pan, -1, 1);
+      head.connect(panNode);
+      head = panNode;
+    }
+    const gainNode = this.ctx.createGain();
+    const targetGain = track.gain * (panNode ? Math.SQRT2 : 1);
+    if (fadeInSec > 0 && gainNode.gain.setValueAtTime && gainNode.gain.linearRampToValueAtTime) {
+      gainNode.gain.setValueAtTime(0, startAt);
+      gainNode.gain.linearRampToValueAtTime(targetGain, startAt + fadeInSec);
+    } else {
+      gainNode.gain.value = targetGain;
+    }
+    head.connect(gainNode);
+    gainNode.connect(this.ctx.destination);
+    // Region loop caps every source at the region end; a preview
+    // window additionally ends at its own end (onended -> chain).
+    const region = this.activeRegion();
+    const windowStart = track.startOffsetSec ?? 0;
+    const offset = clamp((offsetSec - windowStart) * bufferScale, 0, frames / track.sampleRate);
+    const windowEndSec = windowStart + frames / track.sampleRate / bufferScale;
+    const isWindow = track.startOffsetSec !== undefined;
+    const capSec = region && offsetSec < region.endSec
+      ? Math.min(region.endSec, windowEndSec)
+      : isWindow ? windowEndSec : null;
+    if (capSec !== null && capSec > offsetSec) {
+      node.start(startAt, offset, (capSec - offsetSec) * bufferScale);
+    } else {
+      node.start(startAt, offset);
+    }
+    this.sources.push(node);
+    const nodes: TrackNodes = { source: node, gainNode, panNode, eqNodes, track };
+    if (track.id) {
+      const id = track.id;
+      node.onended = () => {
+        if (generation !== this.generation || this.state !== "playing") return;
+        if (this.trackNodes.get(id)?.source !== node) return; // swapped out
+        const activeRegion = this.activeRegion();
+        if (activeRegion && this.positionSec() >= activeRegion.endSec - 0.05) {
+          void this.startAt(activeRegion.startSec);
+        } else if (windowEndSec < this.durationSec - 0.05 && this.positionSec() < this.durationSec - 0.05) {
+          this.deps.onTrackWindowEnd?.(id);
+        }
+      };
+    }
+    return nodes;
+  }
+
   private async startAt(offsetSec: number): Promise<void> {
     this.ctx ??= this.deps.createContext();
     await this.ctx.resume();
@@ -250,38 +450,26 @@ export class PlayerEngine {
     const generation = ++this.generation;
     const startAt = this.ctx.currentTime + 0.05;
     let longest: BufferSourceLike | null = null;
-    let longestFrames = -1;
+    let longestEndSec = -1;
     for (const track of tracks) {
-      const frames = Math.floor(track.pcm.length / 2);
-      if (!frames) continue;
+      const nodes = this.startTrack(track, offsetSec, startAt, generation);
+      if (!nodes) continue;
+      if (track.id) this.trackNodes.set(track.id, nodes);
       const bufferScale = track.bufferScale ?? 1;
-      const node = this.ctx.createBufferSource();
-      node.buffer = this.bufferFor(track, frames);
-      if (node.playbackRate) node.playbackRate.value = this.rate * bufferScale;
-      const gainNode = this.ctx.createGain();
-      gainNode.gain.value = track.gain;
-      node.connect(gainNode);
-      gainNode.connect(this.ctx.destination);
-      // Region loop: cap every source at the region end so onended
-      // fires sample-accurately there and restarts at the start.
-      const region = this.activeRegion();
-      const offset = clamp(offsetSec * bufferScale, 0, frames / track.sampleRate);
-      if (region && offsetSec < region.endSec) {
-        node.start(startAt, offset, (region.endSec - offsetSec) * bufferScale);
-      } else {
-        node.start(startAt, offset);
-      }
-      this.sources.push(node);
-      const songFrames = frames / bufferScale;
-      if (songFrames > longestFrames) { longestFrames = songFrames; longest = node; }
+      const endSec = (track.startOffsetSec ?? 0) +
+        Math.floor(track.pcm.length / 2) / track.sampleRate / bufferScale;
+      if (endSec > longestEndSec) { longestEndSec = endSec; longest = nodes.source; }
     }
     if (longest) {
+      const previous = longest.onended;
       longest.onended = () => {
         if (generation !== this.generation || this.state !== "playing") return;
         const region = this.activeRegion();
         if (region) void this.startAt(region.startSec);
-        else if (this.loop) void this.startAt(0);
-        else this.stop();
+        else if (longestEndSec >= this.durationSec - 0.05) {
+          if (this.loop) void this.startAt(0);
+          else this.stop();
+        } else previous?.();
       };
     }
     this.offsetSec = offsetSec;
@@ -312,6 +500,7 @@ export class PlayerEngine {
       try { node.stop(); } catch { /* already stopped */ }
     }
     this.sources = [];
+    this.trackNodes.clear();
   }
 
   private startTick(): void {

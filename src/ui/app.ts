@@ -4,6 +4,13 @@ import { createSeparationEngine } from "../engines/worker-client";
 import { decodeAudioFile, downloadBlob, encodeWav } from "../audio/audio";
 import { pitchShiftStereo, timeStretchStereo } from "../audio/pitch";
 import {
+  applyMixOffline, clampMix, isAudible, mixDown, type StemEq,
+} from "../audio/mixer";
+import {
+  PreviewCache, planPreviewWindow, renderPreviewWindow,
+} from "../audio/preview";
+import { PitchRenderClient } from "../audio/pitchRenderClient";
+import {
   analyzeSong, confidenceLabel, keyName, transposeShift, NOTE_NAMES, type SongAnalysis,
 } from "../audio/analyze";
 import {
@@ -52,6 +59,10 @@ interface StemState {
   stem: Stem;
   semitones: number;
   gain: number;
+  /** Roadmap #12: pan -1..1, 3-band EQ dB, solo. */
+  pan: number;
+  eq: StemEq;
+  solo: boolean;
   muted: boolean;
   /** Detached stems stay visible but are excluded from play + mix export. */
   detached: boolean;
@@ -139,6 +150,7 @@ export class App {
     getTracks: (mode) => this.playerTracks(mode),
     onChange: () => { this.syncMediaSession(); this.syncPlayerUi(); },
     onTick: () => this.syncPlayerUi(),
+    onTrackWindowEnd: (id) => this.onPreviewWindowEnd(id),
     onLoopRegionCleared: () => {
       this.loopDraft = {};
       this.status = "Loop region cleared (seeked outside it).";
@@ -146,6 +158,12 @@ export class App {
     },
   });
   private syncMediaSession: () => void = () => undefined;
+  // Roadmap #9 fast pitch preview: OLA window cache + full-quality
+  // worker renders that crossfade in when ready.
+  private previewCache = new PreviewCache();
+  private pitchRenderClient: PitchRenderClient | null = null;
+  private pitchPreviewTimer: ReturnType<typeof setTimeout> | null = null;
+  private pitchPreviewPending = new Set<string>();
   private playerScrubbing = false;
   private status = "";
   private abort: AbortController | null = null;
@@ -233,11 +251,13 @@ export class App {
         pcm: this.renderOriginal(), sampleRate: this.source.sampleRate, gain: 1, bufferScale,
       }];
     }
+    const anySolo = this.stems.some((state) => state.solo);
     return this.stems
-      .filter((state) => !state.muted && !state.detached)
+      .filter((state) => isAudible(state, anySolo))
       .map((state) => ({
+        id: state.stem.name,
         pcm: this.renderStem(state), sampleRate: state.stem.sampleRate,
-        gain: state.gain, bufferScale,
+        gain: state.gain, pan: state.pan, eq: state.eq, bufferScale,
       }));
   }
 
@@ -255,6 +275,114 @@ export class App {
   private invalidateRenders(): void {
     for (const state of this.stems) { state.rendered = null; state.renderedKey = undefined; }
     this.originalRendered = null;
+    this.previewCache.invalidate();
+  }
+
+  private stemMix(state: StemState): { pan: number; eq: StemEq; solo: boolean } {
+    return { pan: state.pan, eq: state.eq, solo: state.solo };
+  }
+
+  /**
+   * Roadmap #9: pitch slider moved. Debounce 60 ms, then swap in a
+   * fast OLA preview window around the playhead (crossfade, position
+   * kept) and start the full-quality worker render; when that lands
+   * it crossfades in. Audible latency ~= debounce + ~10-60 ms window
+   * render + 40 ms crossfade.
+   */
+  private schedulePitchPreview(state: StemState): void {
+    this.pitchPreviewPending.add(state.stem.name);
+    if (this.pitchPreviewTimer) clearTimeout(this.pitchPreviewTimer);
+    this.pitchPreviewTimer = setTimeout(() => {
+      this.pitchPreviewTimer = null;
+      const names = [...this.pitchPreviewPending];
+      this.pitchPreviewPending.clear();
+      for (const name of names) {
+        const st = this.stems.find((x) => x.stem.name === name);
+        if (st) this.applyPitchPreview(st);
+      }
+    }, 60);
+  }
+
+  private applyPitchPreview(state: StemState): void {
+    const effective = state.semitones + this.transpose;
+    const key = `${effective}@${this.tempo}`;
+    if (state.rendered && state.renderedKey === key) {
+      // Full render already cached for this pitch: swap it directly.
+      if (this.player.mode === "stems" && this.player.state === "playing") {
+        this.player.replaceTrack(this.stemTrack(state, state.rendered));
+      }
+      return;
+    }
+    if (this.player.mode === "stems" && this.player.state === "playing" &&
+        isAudible(state, this.stems.some((x) => x.solo))) {
+      const durationSec = state.stem.pcm.length / 2 / state.stem.sampleRate;
+      const window = planPreviewWindow(this.player.positionSec(), durationSec);
+      const cacheKey = PreviewCache.key(state.stem.name, effective, this.tempo, window.startSec);
+      let hit = this.previewCache.get(cacheKey);
+      if (!hit) {
+        const started = performance.now();
+        const pcm = renderPreviewWindow(state.stem.pcm, state.stem.sampleRate, effective, this.tempo, window);
+        hit = { pcm, window };
+        this.previewCache.set(cacheKey, hit);
+        this.addLog("app", `pitch preview ${state.stem.name} ${effective}st window ` +
+          `${window.startSec.toFixed(1)}-${window.endSec.toFixed(1)}s rendered in ` +
+          `${Math.round(performance.now() - started)}ms`);
+      }
+      const swapped = this.player.replaceTrack({
+        ...this.stemTrack(state, hit.pcm),
+        startOffsetSec: hit.window.startSec,
+      });
+      if (swapped) {
+        this.status = "Fast pitch preview playing — full quality rendering in the background…";
+        this.renderStatus();
+      }
+    }
+    this.scheduleFullPitchRender(state);
+  }
+
+  private stemTrack(state: StemState, pcm: Float32Array): PlayerTrack {
+    return {
+      id: state.stem.name, pcm, sampleRate: state.stem.sampleRate,
+      gain: state.gain, pan: state.pan, eq: state.eq,
+      bufferScale: this.tempo === 1 ? 1 : 1 / this.tempo,
+    };
+  }
+
+  /** Full phase-vocoder render in a worker; crossfades in when ready. */
+  private scheduleFullPitchRender(state: StemState): void {
+    const effective = state.semitones + this.transpose;
+    const key = `${effective}@${this.tempo}`;
+    if (state.rendered && state.renderedKey === key) return;
+    this.pitchRenderClient ??= new PitchRenderClient();
+    const client = this.pitchRenderClient;
+    void client.render(state.stem.name, state.stem.pcm, effective, this.tempo)
+      .then((pcm) => {
+        if (!pcm) return; // superseded by a newer pitch, or worker failed
+        if (!this.stems.includes(state)) return;
+        if (`${state.semitones + this.transpose}@${this.tempo}` !== key) return;
+        state.rendered = pcm;
+        state.renderedKey = key;
+        this.addLog("app", `pitch full render ${state.stem.name} ${effective}st ready (${client.transport})`);
+        if (this.player.mode === "stems" && this.player.state === "playing" &&
+            isAudible(state, this.stems.some((x) => x.solo))) {
+          if (this.player.replaceTrack(this.stemTrack(state, pcm))) {
+            this.status = "Full-quality pitch render playing.";
+            this.renderStatus();
+          }
+        }
+      });
+  }
+
+  /** Preview window ran out before the full render landed: chain. */
+  private onPreviewWindowEnd(id: string): void {
+    const state = this.stems.find((x) => x.stem.name === id);
+    if (!state) return;
+    const key = `${state.semitones + this.transpose}@${this.tempo}`;
+    if (state.rendered && state.renderedKey === key) {
+      this.player.replaceTrack(this.stemTrack(state, state.rendered));
+    } else {
+      this.applyPitchPreview(state);
+    }
   }
 
   /** New song: music tools reset, then auto-analyze (cached per song). */
@@ -979,7 +1107,7 @@ export class App {
           const decoded = await decodeAudioFile(sb.wav, sb.name, "companion");
           stems.push({ name: sb.name, pcm: decoded.pcm, sampleRate: decoded.sampleRate });
         }
-        this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, muted: false, detached: false, rendered: null }));
+        this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, pan: 0, eq: { low: 0, mid: 0, high: 0 }, solo: false, muted: false, detached: false, rendered: null }));
         this.stemsModel = { id: model.id, name: model.name };
         this.currentProjectId = null;
         this.projectNameDraft = null;
@@ -1143,7 +1271,7 @@ export class App {
       this.addLog("separation", `done ${model.name} in ${((performance.now() - this.engineStartedAt) / 1000).toFixed(1)}s engine, ${((performance.now() - this.separationStartedAt) / 1000).toFixed(1)}s total` +
         (medianSegmentMs !== null ? ` segmentMsMedian=${medianSegmentMs}` : ""));
       await clearCheckpoint(); this.checkpoint = null;
-      this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, muted: false, detached: false, rendered: null }));
+      this.stems = stems.map((stem) => ({ stem, semitones: 0, gain: 1, pan: 0, eq: { low: 0, mid: 0, high: 0 }, solo: false, muted: false, detached: false, rendered: null }));
         this.stemsModel = { id: model.id, name: model.name };
         this.currentProjectId = null;
         this.projectNameDraft = null;
@@ -1301,37 +1429,82 @@ export class App {
       const pitchLabel = el("span", "pitch-label", `${state.semitones > 0 ? "+" : ""}${state.semitones} st`);
       pitch.oninput = () => {
         state.semitones = Number(pitch.value);
-        state.rendered = null;
         pitchLabel.textContent = `${state.semitones > 0 ? "+" : ""}${state.semitones} st`;
+        // Roadmap #9: hear it while dragging (fast preview + worker
+        // full render), not only on release.
+        this.schedulePitchPreview(state);
       };
-      pitch.onchange = () => this.refreshPlayerIfStems();
+      pitch.onchange = () => this.scheduleFullPitchRender(state);
       const gain = el("input");
       gain.type = "range";
       gain.min = "0";
       gain.max = "200";
       gain.value = String(state.gain * 100);
-      gain.oninput = () => { state.gain = Number(gain.value) / 100; };
-      gain.onchange = () => this.refreshPlayerIfStems();
+      gain.oninput = () => {
+        state.gain = Number(gain.value) / 100;
+        this.player.updateMix(state.stem.name, { gain: state.gain });
+      };
       const mute = el("button", "", state.muted ? "Unmute" : "Mute");
       mute.onclick = () => { state.muted = !state.muted; this.render(); this.refreshPlayerIfStems(); };
       const detach = el("button", "", state.detached ? "Attach" : "Detach");
       detach.title = "Detached stems are excluded from play and mix export";
       detach.onclick = () => { state.detached = !state.detached; this.render(); this.refreshPlayerIfStems(); };
+      const solo = el("button", state.solo ? "active" : "", "Solo");
+      solo.setAttribute("aria-pressed", String(state.solo));
+      solo.title = "Solo: only soloed stems play and export";
+      solo.onclick = () => { state.solo = !state.solo; this.render(); this.refreshPlayerIfStems(); };
       const reset = el("button", "", "Reset");
-      reset.title = "Reset pitch and gain for this stem";
-      reset.onclick = () => { state.semitones = 0; state.gain = 1; state.muted = false; state.rendered = null; this.render(); this.refreshPlayerIfStems(); };
+      reset.title = "Reset pitch, gain, pan and EQ for this stem";
+      reset.onclick = () => {
+        state.semitones = 0; state.gain = 1; state.pan = 0;
+        state.eq = { low: 0, mid: 0, high: 0 }; state.solo = false;
+        state.muted = false; state.rendered = null; state.renderedKey = undefined;
+        this.previewCache.invalidate(state.stem.name);
+        this.render(); this.refreshPlayerIfStems();
+      };
       const exportStem = el("button", "", `Export ${this.settings.exportFormat.toUpperCase()}`);
-      exportStem.onclick = () => void this.exportPcm(this.renderStem(state), state.stem.sampleRate,
+      exportStem.onclick = () => void this.exportPcm(
+        applyMixOffline(this.renderStem(state), this.stemMix(state), state.gain, state.stem.sampleRate),
+        state.stem.sampleRate,
         `${state.stem.name}${state.semitones ? `_${state.semitones}st` : ""}`);
       if (state.detached) row.classList.add("detached");
-      row.append(el("label", "", "pitch"), pitch, pitchLabel, el("label", "", "gain"), gain, mute, detach, reset, exportStem);
+      row.append(el("label", "", "pitch"), pitch, pitchLabel, el("label", "", "gain"), gain, mute, solo, detach, reset, exportStem);
+      // Roadmap #12 second row: pan + 3-band EQ, live while playing.
+      const mixRow = el("div", "stem-mix-row");
+      const pan = el("input");
+      pan.type = "range"; pan.min = "-100"; pan.max = "100"; pan.step = "5";
+      pan.value = String(Math.round(state.pan * 100));
+      pan.setAttribute("aria-label", `${state.stem.name} pan`);
+      const panLabel = el("span", "pitch-label",
+        state.pan === 0 ? "center" : state.pan < 0 ? `L${Math.round(-state.pan * 100)}` : `R${Math.round(state.pan * 100)}`);
+      pan.oninput = () => {
+        state.pan = Number(pan.value) / 100;
+        panLabel.textContent = state.pan === 0 ? "center"
+          : state.pan < 0 ? `L${Math.round(-state.pan * 100)}` : `R${Math.round(state.pan * 100)}`;
+        this.player.updateMix(state.stem.name, { pan: state.pan });
+      };
+      mixRow.append(el("label", "", "pan"), pan, panLabel);
+      for (const band of ["low", "mid", "high"] as const) {
+        const eq = el("input");
+        eq.type = "range"; eq.min = "-12"; eq.max = "12"; eq.step = "1";
+        eq.value = String(state.eq[band]);
+        eq.setAttribute("aria-label", `${state.stem.name} EQ ${band}`);
+        const eqLabel = el("span", "pitch-label", `${state.eq[band] > 0 ? "+" : ""}${state.eq[band]} dB`);
+        eq.oninput = () => {
+          state.eq = { ...state.eq, [band]: Number(eq.value) };
+          eqLabel.textContent = `${state.eq[band] > 0 ? "+" : ""}${state.eq[band]} dB`;
+          this.player.updateMix(state.stem.name, { eq: state.eq });
+        };
+        mixRow.append(el("label", "", band), eq, eqLabel);
+      }
+      row.append(mixRow);
       // Per-stem waveform (unshifted PCM: pitch keeps envelope timing);
       // tap seeks, playhead/region stay synced with the player.
       row.append(createWaveform({
         peaks: this.ensurePeaks(state.stem.pcm),
         durationSec: state.stem.pcm.length / 2 / state.stem.sampleRate,
         mode: "tap",
-        dimmed: state.muted || state.detached,
+        dimmed: !isAudible(state, this.stems.some((x) => x.solo)),
         label: `${state.stem.name} waveform — tap to seek`,
         onSeek: (sec) => void this.player.seek(sec),
       }));
@@ -1339,28 +1512,36 @@ export class App {
     }
     const controls = el("div", "row");
     controls.append(el("span", "meta",
-      "Preview with the player above: Stems mode plays this mix (pitch/gain/mute/detach apply live), Original plays the untouched song."));
+      "Preview with the player above: Stems mode plays this mix (pitch preview, gain, pan, EQ, mute, solo and detach apply live), Original plays the untouched song."));
     const resetAll = el("button", "", "Reset all sliders");
     resetAll.onclick = () => {
-      for (const st of this.stems) { st.semitones = 0; st.gain = 1; st.muted = false; st.detached = false; st.rendered = null; }
+      for (const st of this.stems) {
+        st.semitones = 0; st.gain = 1; st.pan = 0; st.eq = { low: 0, mid: 0, high: 0 };
+        st.solo = false; st.muted = false; st.detached = false;
+        st.rendered = null; st.renderedKey = undefined;
+      }
+      this.previewCache.invalidate();
       this.render();
       this.refreshPlayerIfStems();
     };
     const exportMix = el("button", "", `Export mix ${this.settings.exportFormat.toUpperCase()}`);
     exportMix.onclick = () => {
-      const audible = this.stems.filter((state) => !state.muted && !state.detached);
-      const frames = audible.length ? this.renderStem(audible[0]).length : 0;
-      const mix = new Float32Array(frames);
-      for (const state of audible) {
-        const pcm = this.renderStem(state);
-        for (let i = 0; i < Math.min(frames, pcm.length); i++) mix[i] += pcm[i] * state.gain;
-      }
+      const anySolo = this.stems.some((state) => state.solo);
+      const audible = this.stems.filter((state) => isAudible(state, anySolo));
+      // Export includes gain + pan + EQ (offline DSP, same law as live).
+      const mix = mixDown(
+        audible.map((state) => ({
+          pcm: this.renderStem(state), mix: this.stemMix(state), gain: state.gain,
+        })),
+        this.stems[0].stem.sampleRate,
+      );
       void this.exportPcm(mix, this.stems[0].stem.sampleRate, "mix");
     };
     const presetOut = el("button", "", "Export preset");
     presetOut.onclick = () => {
       const preset = { app: "out-of-pitch-preset", version: 1, stems: this.stems.map((st) => ({
-        name: st.stem.name, semitones: st.semitones, gain: st.gain, muted: st.muted, detached: st.detached })) };
+        name: st.stem.name, semitones: st.semitones, gain: st.gain, muted: st.muted, detached: st.detached,
+        pan: st.pan, eq: st.eq, solo: st.solo })) };
       downloadBlob(new Blob([JSON.stringify(preset, null, 2)], { type: "application/json" }), "out-of-pitch-preset.json");
     };
     const presetIn = createFileButton({ label: "Import preset…", accept: ".json,application/json", onFile: async (file) => {
@@ -1368,7 +1549,13 @@ export class App {
         const preset = JSON.parse(await file.text());
         for (const saved of preset.stems ?? []) {
           const st = this.stems.find((x) => x.stem.name === saved.name);
-          if (st) { st.semitones = saved.semitones ?? 0; st.gain = saved.gain ?? 1; st.muted = !!saved.muted; st.detached = !!saved.detached; st.rendered = null; }
+          if (st) {
+            st.semitones = saved.semitones ?? 0; st.gain = saved.gain ?? 1;
+            st.muted = !!saved.muted; st.detached = !!saved.detached;
+            const mix = clampMix(saved);
+            st.pan = mix.pan; st.eq = mix.eq; st.solo = mix.solo;
+            st.rendered = null; st.renderedKey = undefined;
+          }
         }
         this.status = "Preset applied.";
         this.refreshPlayerIfStems();
@@ -1436,6 +1623,7 @@ export class App {
         stems: this.stems.map((st) => ({
           name: st.stem.name, pcm: st.stem.pcm, semitones: st.semitones,
           gain: st.gain, muted: st.muted, detached: st.detached,
+          pan: st.pan, eq: st.eq, solo: st.solo,
         })),
         loopRegion: this.player.loopRegion
           ? { ...this.player.loopRegion, on: this.player.loopRegionOn } : null,

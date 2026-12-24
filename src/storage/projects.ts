@@ -1,5 +1,6 @@
 import { encodeWav } from "../audio/audio";
 import type { Stem } from "../types";
+import { clampMix, defaultMix, type StemEq } from "../audio/mixer";
 
 /**
  * Project save/load (roadmap #5): separated stems + mixer state survive
@@ -23,6 +24,10 @@ export interface ProjectStemMeta {
   gain: number;
   muted: boolean;
   detached: boolean;
+  /** Roadmap #12 (optional: older projects lack them -> defaults). */
+  pan?: number;
+  eq?: StemEq;
+  solo?: boolean;
 }
 
 export interface ProjectMeta {
@@ -68,6 +73,9 @@ export interface ProjectSaveInput {
     gain: number;
     muted: boolean;
     detached: boolean;
+    pan?: number;
+    eq?: StemEq;
+    solo?: boolean;
   }[];
   loopRegion: ProjectMeta["loopRegion"];
   musicTools?: ProjectMeta["musicTools"];
@@ -83,6 +91,9 @@ export interface RestoredStemState {
   gain: number;
   muted: boolean;
   detached: boolean;
+  pan: number;
+  eq: StemEq;
+  solo: boolean;
   rendered: Float32Array | null;
 }
 
@@ -167,6 +178,7 @@ export function restoreStemStates(
       gain: saved.gain,
       muted: saved.muted,
       detached: saved.detached,
+      ...clampMix({ pan: saved.pan, eq: saved.eq, solo: saved.solo }),
       rendered: null,
     };
   });
@@ -295,6 +307,9 @@ export class ProjectStore {
       gain: stem.gain,
       muted: stem.muted,
       detached: stem.detached,
+      pan: stem.pan ?? defaultMix().pan,
+      eq: stem.eq ?? defaultMix().eq,
+      solo: !!stem.solo,
     }));
     const wavs = input.stems.map((stem) => encodeWav(stem.pcm, input.sampleRate));
     const meta: ProjectMeta = {

@@ -296,3 +296,14 @@ input[type="color"]::-moz-color-swatch { border: 1px solid var(--border); border
 .music-tools { margin: 14px 0; }
 .analysis-summary { font-weight: 600; font-variant-numeric: tabular-nums; }
 .tempo-row input[type="range"] { flex: 1; min-width: 120px; padding: 0; }
+
+/* Roadmap #12: pan/EQ second row per stem + solo active state. */
+.stem-mix-row {
+  display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  flex-basis: 100%;
+}
+.stem-mix-row input[type="range"] { flex: 1 1 90px; min-width: 80px; padding: 0; }
+.stem-mix-row label { color: var(--muted); font-size: 0.9rem; }
+.stem-row button.active {
+  background: var(--accent-2); color: #241a00; font-weight: 700; border-color: transparent;
+}

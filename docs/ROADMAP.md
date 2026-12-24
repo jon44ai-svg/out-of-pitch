@@ -18,10 +18,10 @@ Releases as `out-of-pitch-v<version>.apk`).
 | 6 | Companion auto-discovery / embedded | **Discovery shipped v0.7.19** — configured URL + loopback 8787-8790 probed in parallel on start / Settings Find companion, identity-checked, found URL persists; plus APK self-update offer from GitHub Releases and clean model-size text. **#6b embedded companion in APK pending** (Termux RUN_COMMAND / native work) |
 | 7 | Key/BPM, auto-transpose, tempo | **Shipped v0.7.22** — pure-TS analysis (spectral-flux autocorr BPM 60-180 + chroma/Krumhansl-Schmuckler key, confidence-labeled, auto on song load, cached per song), target-key picker transposing all stems by shortest path (global offset, per-stem pitch kept, mode-change warned), tempo 0.5-1.5x pitch-preserved phase-vocoder render (preview + exports, loop/seek in song seconds); persisted in projects |
 | 8 | MDX variants + KARA_2 | **Shipped v0.7.23** — parameterised MDX engine (n_fft/dim_f/dim_t/compensate/primary+residual stems): Inst HQ 3 instrumental-first (6144/3072, 66,759,214 B), Kim Vocal 2 clean vocals (7680/3072), KARA 2 lead/backing vocals (5120/2048, 52,786,726 B); all sha256-pinned + graph-smoked, browser worker + companion-native (mdx_separate.py, no torch), picker grouped by purpose. Inst_Main/MDX23C cut (unverified compensate / no ONNX). Kim/KARA no per-file license: download-on-demand + credit |
-| 9 | Real-time pitch preview | Hear pitch changes while dragging, not only on release |
+| 9 | Real-time pitch preview | **Shipped v0.7.25** — fast OLA granular preview window (12 s around playhead, 60 ms debounce, crossfade swap, windows chain) while dragging; full phase-vocoder render in a dedicated worker crossfades in when ready; honest fast-preview status |
 | 10 | Rubber Band pitch | Replace phase vocoder; GPL/commercial license decision required |
 | 11 | Batch queue | Queue multiple songs/models, progress + ETA per item |
-| 12 | Solo/pan/EQ mixer | Per-stem solo, pan, EQ on top of mute/detach/gain |
+| 12 | Solo/pan/EQ mixer | **Shipped v0.7.25** — per-stem solo (was missing), pan (StereoPanner, equal-power, center unity) + 3-band EQ (200 Hz/1 kHz/4 kHz biquads ±12 dB), live node-param updates while playing, export mix/stem includes pan/EQ/gain via offline DSP, persisted in projects + presets |
 | 13 | Model A/B + ensemble | Compare models on the same song; ensemble/average stems |
 | 14 | ZIP/share export | All stems + mix as one ZIP, Android share sheet |
 | 15 | Lyrics karaoke | Synced lyrics over the vocal stem |
