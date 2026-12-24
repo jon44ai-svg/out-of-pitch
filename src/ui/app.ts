@@ -17,7 +17,7 @@ import {
 } from "../storage/audioLibrary";
 import {
   downloadYoutubeAudio, fetchYoutubeFormats, formatDuration, formatViews,
-  companionModelParam, decideDiscovery, discoverCompanion, fetchCapabilities, fetchSuggestions, isCompanionUnavailable, rankFormats, separateViaCompanion, searchYoutube, type CompanionProbe, type YoutubeSearchResult,
+  companionModelParam, CompanionJobCancelledError, decideDiscovery, discoverCompanion, fetchCapabilities, fetchSuggestions, formatCompanionJob, isCompanionUnavailable, JobApiUnsupportedError, rankFormats, separateViaCompanion, separateViaCompanionJob, searchYoutube, type CompanionProbe, type YoutubeSearchResult,
 } from "../youtube/companion";
 import { currentCapabilities } from "../runtime/capabilities";
 import {
@@ -836,8 +836,9 @@ export class App {
     if (chosen && isCompanionModel(chosen)) {
       section.append(el("p", "meta",
         `${chosen.name} is a companion quality model: separation runs on your companion ` +
-        `(phone: Termux, UPDATE=1 zsh ~/companion-termux.zsh if it is older than v0.7.16), ` +
-        `first run downloads ${modelSizeLabel(chosen)} there. License: ${chosen.license}.`));
+        `(phone: Termux, UPDATE=1 zsh ~/companion-termux.zsh if it is older than v0.7.24), ` +
+        `first run downloads ${modelSizeLabel(chosen)} there. License: ${chosen.license}.` +
+        (chosen.description ? ` ${chosen.description}` : "")));
     } else if (chosen && !isRunnable(chosen.engine)) {
       section.append(el("p", "meta",
         `${chosen.name} is catalogued (${modelSizeLabel(chosen)}) but ${this.words.notWired}, so it cannot separate here today. ` +
@@ -932,14 +933,47 @@ export class App {
     }
     if ((companionOnly || this.settings.computeMode === "companion") && !opts.resume) {
       this.separating = true; this.render();
+      // Roadmap #3b: Cancel must reach the companion job (kills the
+      // child there), so the abort controller exists for this branch too.
+      this.abort = new AbortController();
       try {
         this.startHeartbeat(companionOnly && this.settings.computeMode !== "companion"
           ? `${model.name} needs the companion (it cannot run on this device) — separating there…`
           : `Separating on native companion (${model.name})… phone is only the client`);
         this.renderStatus();
-        const { stems: stemBlobs, meta } = await separateViaCompanion(
-          this.settings.companionUrl, encodeWav(source.pcm, source.sampleRate),
-          companionModelParam(model), this.settings.heaviness);
+        const wav = encodeWav(source.pcm, source.sampleRate);
+        const param = companionModelParam(model);
+        // Quality models are long runs: job API with progress + real
+        // cancel. A pre-0.7.24 companion has no /jobs -- fall back to
+        // the synchronous route and say so (no progress/cancel there).
+        const runCompanion = async () => {
+          if (!companionOnly) {
+            return separateViaCompanion(this.settings.companionUrl, wav, param,
+              this.settings.heaviness);
+          }
+          try {
+            return await separateViaCompanionJob(this.settings.companionUrl, wav, param,
+              this.settings.heaviness, {
+                signal: this.abort?.signal,
+                onProgress: (job) => {
+                  this.progress.label = formatCompanionJob(job, model.name);
+                  this.progress.fraction = job.percent !== null ? job.percent / 100 : null;
+                  this.renderStatus();
+                },
+              });
+          } catch (err) {
+            if (!(err instanceof JobApiUnsupportedError)) throw err;
+            this.progress.label =
+              `${model.name}: companion is older than v0.7.24 (no job progress/cancel) — ` +
+              "running the synchronous route; update it (UPDATE=1 zsh ~/companion-termux.zsh) " +
+              "for progress + Cancel.";
+            this.addLog("separation", `job API unsupported, sync fallback ${model.name}`);
+            this.renderStatus();
+            return separateViaCompanion(this.settings.companionUrl, wav, param,
+              this.settings.heaviness);
+          }
+        };
+        const { stems: stemBlobs, meta } = await runCompanion();
         const stems = [];
         for (const sb of stemBlobs) {
           const decoded = await decodeAudioFile(sb.wav, sb.name, "companion");
@@ -961,6 +995,13 @@ export class App {
         return;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
+        if (err instanceof CompanionJobCancelledError) {
+          this.endHeartbeat();
+          this.status = `${model.name} separation cancelled on the companion.`;
+          this.addLog("separation", `companion job cancelled ${model.name}`);
+          this.separating = false; this.render();
+          return;
+        }
         if (companionOnly) {
           // No local engine exists for this model: say so plainly, with
           // the companion update/start commands, instead of falling back.

@@ -155,13 +155,15 @@ describe("companion quality tier allowlist (roadmap #3a)", () => {
     const server = await import("../companion/server.mjs");
     const dir = mkdtempSync(join(tmpdir(), "oop-quality-"));
     let status = await server.qualityModelsStatus(dir);
-    expect(status).toEqual([expect.objectContaining({ file: "htdemucs.yaml", downloaded: false })]);
+    expect(status).toEqual(expect.arrayContaining([
+      expect.objectContaining({ file: "htdemucs.yaml", downloaded: false }),
+      expect.objectContaining({ file: "vocals_mel_band_roformer.ckpt", downloaded: false })]));
     writeFileSync(join(dir, "htdemucs.yaml"), "x");
     status = await server.qualityModelsStatus(dir);
-    expect(status[0].downloaded).toBe(false);
+    expect(status.find((q: { file: string }) => q.file === "htdemucs.yaml").downloaded).toBe(false);
     writeFileSync(join(dir, "checkpoint.th"), "x");
     status = await server.qualityModelsStatus(dir);
-    expect(status[0].downloaded).toBe(true);
+    expect(status.find((q: { file: string }) => q.file === "htdemucs.yaml").downloaded).toBe(true);
   });
 
   it("fake audio-separator e2e: HTDemucs stems ordered, unknown model 501", async () => {
@@ -191,8 +193,9 @@ for (const stem of ["Vocals", "Other", "Drums", "Bass"])
         await new Promise((r) => setTimeout(r, 100));
       }
       const caps = await (await fetch(`http://127.0.0.1:${port}/capabilities`)).json();
-      expect(caps.qualityModels).toEqual([
-        expect.objectContaining({ file: "htdemucs.yaml", downloaded: false })]);
+      expect(caps.qualityModels).toEqual(expect.arrayContaining([
+        expect.objectContaining({ file: "htdemucs.yaml", downloaded: false }),
+        expect.objectContaining({ file: "vocals_mel_band_roformer.ckpt", downloaded: false })]));
       const res = await fetch(`http://127.0.0.1:${port}/separate?model=htdemucs.yaml&heaviness=balanced`, {
         method: "POST", body: new Uint8Array([82, 73, 70, 70]),
         headers: { "Content-Type": "audio/wav" },

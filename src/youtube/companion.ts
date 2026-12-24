@@ -147,6 +147,9 @@ export interface CompanionCapabilities {
   threads?: { companion: number; spleeter: Record<string, number> };
   /** Roadmap #3a: quality-tier models + first-run download state. */
   qualityModels?: { file: string; downloaded: boolean; downloadNote: string | null }[];
+  /** Roadmap #3b: job API (progress/cancel) + companion RAM. */
+  jobs?: boolean;
+  memory?: { totalBytes: number; freeBytes: number };
 }
 
 export async function fetchCapabilities(companionUrl: string): Promise<CompanionCapabilities> {
@@ -215,6 +218,117 @@ export async function separateViaCompanion(
       return { name: stem.name, wav: new Blob([bytes], { type: "audio/wav" }) };
     }),
     meta: (data.meta as CompanionSeparationMeta | undefined) ?? null,
+  };
+}
+
+/** Roadmap #3b job status as reported by POST/GET /jobs. */
+export interface CompanionJob {
+  id: string; model: string; heaviness: string;
+  status: "queued" | "running" | "done" | "error" | "cancelled";
+  stage: string; percent: number | null;
+  elapsedSec: number; etaSec: number | null; queuePosition: number;
+  warning: string | null; error: string | null;
+}
+
+/** Old companion without /jobs: caller falls back to synchronous. */
+export class JobApiUnsupportedError extends Error {
+  constructor() { super("Companion has no job API (older than v0.7.24)."); }
+}
+export class CompanionJobCancelledError extends Error {
+  constructor() { super("Companion job cancelled."); }
+}
+
+const JOB_STAGE_LABELS: Record<string, string> = {
+  queued: "queued on the companion",
+  "downloading-model": "downloading model weights on the companion (first run)",
+  "loading-model": "loading model on the companion",
+  separating: "separating on the companion",
+  "collecting-stems": "collecting stems",
+  done: "done", cancelled: "cancelled",
+};
+
+/** One honest status line for a companion job (pure; unit-tested). */
+export function formatCompanionJob(job: CompanionJob, modelName: string): string {
+  const stage = JOB_STAGE_LABELS[job.stage] ?? job.stage;
+  const parts = [`${modelName}: ${stage}`];
+  if (job.status === "queued" && job.queuePosition > 0) {
+    parts.push(`queue position ${job.queuePosition} (one heavy job at a time)`);
+  }
+  if (job.percent !== null && job.status === "running") parts.push(`${job.percent}%`);
+  if (job.elapsedSec > 0) parts.push(`${job.elapsedSec}s elapsed`);
+  if (job.etaSec !== null && job.status === "running") {
+    parts.push(`~${job.etaSec}s left`);
+  } else if (job.status === "running" && job.percent === null) {
+    parts.push("time left unknown until progress is reported");
+  }
+  if (job.warning) parts.push(job.warning);
+  return parts.join(" · ");
+}
+
+/**
+ * Long quality separation via the job API: POST /jobs, poll status,
+ * fetch stems. AbortSignal cancels the job on the companion (real
+ * cancel: the child process is killed), not just the polling.
+ * Throws JobApiUnsupportedError on a pre-0.7.24 companion (404).
+ */
+export async function separateViaCompanionJob(
+  companionUrl: string, wav: Blob, modelFile: string, heaviness = "eco",
+  opts: {
+    onProgress?: (job: CompanionJob) => void;
+    signal?: AbortSignal;
+    pollMs?: number;
+    fetchImpl?: typeof fetch;
+    sleep?: (ms: number) => Promise<void>;
+  } = {},
+): Promise<{ stems: { name: string; wav: Blob }[]; meta: CompanionSeparationMeta | null }> {
+  const base = companionUrl.replace(/\/$/, "");
+  const doFetch = opts.fetchImpl ?? fetch;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
+  let res: Response;
+  try {
+    res = await doFetch(
+      `${base}/jobs?model=${encodeURIComponent(modelFile)}&heaviness=${encodeURIComponent(heaviness)}`,
+      { method: "POST", body: wav, headers: { "Content-Type": "audio/wav" } });
+  } catch {
+    throw new Error(
+      `Companion not reachable at ${companionUrl}. Start it with: npm run companion ` +
+        `(on the phone: zsh companion/termux.zsh; or set the companion URL in Settings).`);
+  }
+  if (res.status === 404) throw new JobApiUnsupportedError();
+  const created = await res.json().catch(() => ({})) as CompanionJob & { error?: string };
+  if (!res.ok) throw new Error(created.error ?? `Companion job failed (${res.status}).`);
+  const jobId = created.id;
+  opts.onProgress?.(created);
+  for (;;) {
+    if (opts.signal?.aborted) {
+      await doFetch(`${base}/jobs/${jobId}/cancel`, { method: "POST" }).catch(() => null);
+      throw new CompanionJobCancelledError();
+    }
+    await sleep(opts.pollMs ?? 2000);
+    const statusRes = await doFetch(`${base}/jobs/${jobId}`);
+    const job = await statusRes.json().catch(() => ({})) as CompanionJob & { error?: string };
+    if (!statusRes.ok) {
+      throw new Error(job.error ?? `Companion job status failed (${statusRes.status}).`);
+    }
+    opts.onProgress?.(job);
+    if (job.status === "done") break;
+    if (job.status === "cancelled") throw new CompanionJobCancelledError();
+    if (job.status === "error") {
+      throw new Error(job.error ?? "Companion job failed.");
+    }
+  }
+  const resultRes = await doFetch(`${base}/jobs/${jobId}/result`);
+  const data = await resultRes.json().catch(() => ({})) as
+    { stems?: { name: string; wavBase64: string }[]; error?: string };
+  if (!resultRes.ok || !data.stems) {
+    throw new Error(data.error ?? `Companion job result failed (${resultRes.status}).`);
+  }
+  return {
+    stems: data.stems.map((stem) => {
+      const bytes = Uint8Array.from(atob(stem.wavBase64), (c) => c.charCodeAt(0));
+      return { name: stem.name, wav: new Blob([bytes], { type: "audio/wav" }) };
+    }),
+    meta: { engine: "audio-separator job" },
   };
 }
 

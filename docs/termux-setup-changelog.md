@@ -1,5 +1,8 @@
 # Termux setup changelog — Jon's realme 11 Pro+ (Dimensity 7050)
 
+## 2026-12-24 v0.7.24 companion
+- No new Termux packages. Companion gains /jobs API (progress/cancel) and Mel-Band RoFormer Kim (vocals_mel_band_roformer.ckpt, ~913 MB downloaded by audio-separator into ~/.cache/out-of-pitch-companion/models on first Mel-Band run; est. 10-15 min eco, plug in). Update: UPDATE=1 zsh ~/companion-termux.zsh
+
 ## 2026-12-24 v0.7.23 (roadmap #8 MDX variants + KARA_2)
 - Companion 0.7.23: mdx_separate.py parameterised (n_fft/compensate/
   primary+residual stems); Inst HQ 3, Kim Vocal 2, KARA 2 run natively

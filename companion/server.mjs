@@ -22,11 +22,11 @@
  */
 import { createServer } from "node:http";
 import { execFile, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { constants } from "node:fs";
-import { homedir } from "node:os";
+import { freemem, homedir, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -311,6 +311,28 @@ export const AUDIO_SEPARATOR_MODELS = {
       max: ["--demucs_shifts", "4", "--demucs_overlap", "0.25"],
     },
   },
+  // Roadmap #3b: Mel-Band RoFormer Kim (Kimberley Jensen vocals model,
+  // MIT; audio-separator MDXC, vocals SDR 12.6). Verified 2026-12-24:
+  // filename in audio-separator's model list; ckpt 913,106,900 B
+  // (MelBandRoformer.ckpt, sha256 87201f4d...). The unwa FT variant
+  // (mel_band_roformer_kim_ft_unwa.ckpt, SDR 12.4) has no clear license,
+  // so the original MIT Kim checkpoint is the one allowlisted. Weights
+  // download onto the user's companion on first run, never bundled.
+  // --mdxc_overlap is a window count 2-50 (default 8); eco 2 keeps a
+  // phone run at est. 10-15 min instead of ~4x that at overlap 8.
+  "vocals_mel_band_roformer.ckpt": {
+    arch: "mdxc",
+    quality: true,
+    stems: ["vocals", "accompaniment"],
+    stemAliases: { other: "accompaniment" },
+    downloadNote: "~913 MB checkpoint downloads on the companion on first run; " +
+      "separation est. 10-15 min on eco on the phone — plug in",
+    heavinessArgs: {
+      eco: ["--mdxc_overlap", "2"],
+      balanced: ["--mdxc_overlap", "4"],
+      max: ["--mdxc_overlap", "8"],
+    },
+  },
   // Browser MDX models also run natively here when compute mode is
   // companion (pre-#3a behaviour, now allowlisted instead of free-form).
   "UVR-MDX-NET-Voc_FT.onnx": {
@@ -385,6 +407,212 @@ export async function qualityModelsStatus(modelDir = companionModelDir()) {
       downloadNote: spec.downloadNote ?? null,
     }));
 }
+
+/**
+ * Roadmap #3b: companion job API for long audio-separator runs
+ * (HTDemucs, Mel-Band Kim). A 10-15 min Mel-Band run cannot be one
+ * synchronous HTTP request: no progress, no cancel, and a dropped
+ * connection loses everything. Jobs run one heavy separation at a
+ * time (queue honesty: position is reported, never parallel torch
+ * runs fighting over 4 threads), progress is parsed from the child's
+ * tqdm output when present and is otherwise stage + elapsed only --
+ * percent/ETA are null rather than invented. Finished jobs (stems
+ * included) expire after JOB_TTL_MS. The synchronous /separate route
+ * stays for fast native models and old PWAs.
+ */
+export const JOB_TTL_MS = 30 * 60_000;
+const JOB_TIMEOUT_MS = 90 * 60_000;
+
+/** Parse one child output line into {percent, stage} hints (pure). */
+export function parseChildProgress(line) {
+  const text = String(line ?? "");
+  // tqdm: " 45%|████▌     | 9/20 [01:23<01:40,  9.2s/it]"
+  const tqdm = text.match(/(\d{1,3})%\|/);
+  if (tqdm) {
+    return { percent: Math.min(100, Number(tqdm[1])),
+      stage: /download/i.test(text) ? "downloading-model" : "separating" };
+  }
+  if (/download/i.test(text)) return { percent: null, stage: "downloading-model" };
+  if (/separat|processing|loading model/i.test(text)) {
+    return { percent: null, stage: /loading model/i.test(text) ? "loading-model" : "separating" };
+  }
+  return null;
+}
+
+/** Honest ETA: only from a real percent + elapsed, else null. */
+export function jobEtaSec(percent, elapsedSec) {
+  if (!percent || percent <= 0 || percent >= 100 || !(elapsedSec > 0)) return null;
+  return Math.round(elapsedSec * (100 - percent) / percent);
+}
+
+/**
+ * Run one allowlisted audio-separator model via spawn (not execFile)
+ * so progress streams and cancel can kill the child. Thread-cap env
+ * preserved. onProgress({stage, percent}); registerChild(child) lets
+ * the job manager cancel. Returns {stems:[{name,wavBase64}]}.
+ */
+async function runAudioSeparator(model, wavBuffer, heaviness, opts = {}) {
+  const sep = await findAudioSeparator();
+  if (!sep) { const err = new Error(AUDIO_SEPARATOR_HINT); err.status = 501; throw err; }
+  const spec = AUDIO_SEPARATOR_MODELS[model];
+  const dir = await makeWorkDir();
+  try {
+    const { readdir } = await import("node:fs/promises");
+    await writeFile(join(dir, "input.wav"), wavBuffer);
+    // audio-separator defaults model dir to /tmp (absent in Termux).
+    const modelDir = companionModelDir();
+    await mkdir(modelDir, { recursive: true });
+    const downloaded = (await qualityModelsStatus(modelDir))
+      .find((q) => q.file === model)?.downloaded;
+    opts.onProgress?.({ stage: downloaded === false ? "downloading-model" : "loading-model",
+      percent: null });
+    await new Promise((resolve, reject) => {
+      const child = spawn(sep,
+        audioSeparatorArgs(model, heaviness, modelDir, dir, join(dir, "input.wav")),
+        { env: companionThreadEnv() });
+      opts.registerChild?.(child);
+      let tail = "";
+      const timer = setTimeout(() => child.kill("SIGKILL"), opts.timeoutMs ?? JOB_TIMEOUT_MS);
+      const onData = (chunk) => {
+        const text = String(chunk);
+        tail = (tail + text).slice(-2000);
+        for (const line of text.split(/[\r\n]+/)) {
+          const hint = parseChildProgress(line);
+          if (hint) opts.onProgress?.(hint);
+        }
+      };
+      child.stdout.on("data", onData);
+      child.stderr.on("data", onData);
+      child.on("error", (err) => { clearTimeout(timer); reject(err); });
+      child.on("close", (code, signal) => {
+        clearTimeout(timer);
+        if (code === 0) resolve();
+        else if (signal) {
+          const err = new Error(`audio-separator stopped (${signal})`);
+          err.cancelled = true;
+          reject(err);
+        } else reject(new Error(
+          `audio-separator failed for ${model}: ${tail.slice(-600)}`));
+      });
+    });
+    opts.onProgress?.({ stage: "collecting-stems", percent: 100 });
+    const files = (await readdir(dir)).filter((f) => f.endsWith(".wav") && f !== "input.wav");
+    const stems = [];
+    for (const f of files) {
+      const name = stemNameFromFile(f, spec.stemAliases ?? {});
+      if (name) stems.push({ name, wavBase64: (await readFile(join(dir, f))).toString("base64") });
+    }
+    stems.sort((a, b) =>
+      (spec.stems.indexOf(a.name) + 1 || 99) - (spec.stems.indexOf(b.name) + 1 || 99));
+    if (!stems.length) throw new Error("Companion separation produced no stems.");
+    return { stems };
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+const jobs = new Map();
+const jobQueue = [];
+let runningJobId = null;
+
+function sweepJobs(now = Date.now()) {
+  for (const [id, job] of jobs) {
+    if (job.finishedAt && now - job.finishedAt > JOB_TTL_MS) jobs.delete(id);
+  }
+}
+
+export function jobStatus(job, now = Date.now()) {
+  const elapsedSec = job.startedAt
+    ? Math.round(((job.finishedAt ?? now) - job.startedAt) / 1000) : 0;
+  return {
+    id: job.id, model: job.model, heaviness: job.heaviness,
+    status: job.status, stage: job.stage, percent: job.percent,
+    elapsedSec, etaSec: job.status === "running" ? jobEtaSec(job.percent, elapsedSec) : null,
+    queuePosition: job.status === "queued" ? jobQueue.indexOf(job.id) + 1 : 0,
+    warning: job.warning ?? null,
+    error: job.error ?? null,
+  };
+}
+
+async function pumpJobs() {
+  if (runningJobId || !jobQueue.length) return;
+  const id = jobQueue.shift();
+  const job = jobs.get(id);
+  if (!job || job.status !== "queued") return pumpJobs();
+  runningJobId = id;
+  job.status = "running";
+  job.startedAt = Date.now();
+  try {
+    const { stems } = await runAudioSeparator(job.model, job.wav, job.heaviness, {
+      onProgress: ({ stage, percent }) => {
+        if (stage) job.stage = stage;
+        if (percent !== null && percent !== undefined) job.percent = percent;
+      },
+      registerChild: (child) => { job.child = child; },
+    });
+    if (job.status === "cancelled") return;
+    job.result = { stems };
+    job.status = "done";
+    job.stage = "done";
+    job.percent = 100;
+  } catch (err) {
+    if (job.status !== "cancelled") {
+      job.status = err.cancelled ? "cancelled" : "error";
+      job.error = String(err.message || err);
+    }
+  } finally {
+    job.finishedAt = Date.now();
+    job.wav = null; // free the upload; stems stay until TTL
+    job.child = null;
+    runningJobId = null;
+    setTimeout(() => sweepJobs(), JOB_TTL_MS + 1000).unref?.();
+    void pumpJobs();
+  }
+}
+
+/** Create a queued job for an allowlisted audio-separator model. */
+export function createJob(model, heaviness, wavBuffer) {
+  sweepJobs();
+  const job = {
+    id: randomUUID(), model, heaviness, wav: wavBuffer,
+    status: "queued", stage: "queued", percent: null,
+    createdAt: Date.now(), startedAt: null, finishedAt: null,
+    error: null, result: null, child: null,
+    // RAM guard: Mel-Band fp32 weights alone are ~913 MB; torch +
+    // activations need several GB. Warn, never block (Jon's 12 GB
+    // phone is fine; a 4 GB companion would OOM mid-run).
+    warning: model === "vocals_mel_band_roformer.ckpt" && totalmem() < 6 * 1024 ** 3
+      ? `This companion reports ${(totalmem() / 1024 ** 3).toFixed(1)} GB RAM; ` +
+        "Mel-Band RoFormer may run out of memory. Close other apps, or use HTDemucs/Spleeter."
+      : null,
+  };
+  jobs.set(job.id, job);
+  jobQueue.push(job.id);
+  void pumpJobs();
+  return job;
+}
+
+export function cancelJob(id) {
+  const job = jobs.get(id);
+  if (!job) return null;
+  if (job.status === "queued") {
+    job.status = "cancelled";
+    job.stage = "cancelled";
+    job.finishedAt = Date.now();
+    job.wav = null;
+    const at = jobQueue.indexOf(id);
+    if (at >= 0) jobQueue.splice(at, 1);
+  } else if (job.status === "running") {
+    job.status = "cancelled";
+    job.stage = "cancelled";
+    job.child?.kill("SIGTERM");
+    const child = job.child;
+    setTimeout(() => child?.kill("SIGKILL"), 5000).unref?.();
+  }
+  return job;
+}
+
+export const getJob = (id) => { sweepJobs(); return jobs.get(id) ?? null; };
 
 export function audioSeparatorCandidates(env = process.env, home = homedir()) {
   return [
@@ -674,6 +902,10 @@ const server = createServer(async (req, res) => {
         audioSeparator: !!sep,
         // Speed bundle: native thread caps actually in force.
         threads: { companion: COMPANION_THREADS, spleeter: SPLEETER_THREADS },
+        // Roadmap #3b: job API (progress/cancel for long quality runs)
+        // + RAM so the PWA can warn before a Mel-Band run OOMs.
+        jobs: true,
+        memory: { totalBytes: totalmem(), freeBytes: freemem() },
         qualityModels,
         hint: engines.length ? null : SCNET_INSTALL_HINT,
       });
@@ -727,34 +959,52 @@ const server = createServer(async (req, res) => {
           `Supported: ${Object.keys(AUDIO_SEPARATOR_MODELS).join(", ")} (+ SCNet). ` +
           `Update the companion if the PWA is newer (phone: UPDATE=1 zsh ~/companion-termux.zsh).` });
       }
-      const sep = await findAudioSeparator();
-      if (!sep) return json(res, 501, { error: AUDIO_SEPARATOR_HINT });
-      const spec = AUDIO_SEPARATOR_MODELS[model];
-      const dir = await makeWorkDir();
       try {
-        const { readdir } = await import("node:fs/promises");
-        await writeFile(join(dir, "input.wav"), wav);
-        // audio-separator defaults model dir to /tmp (absent in Termux).
-        const modelDir = companionModelDir();
-        await mkdir(modelDir, { recursive: true });
-        try {
-          await run(sep, audioSeparatorArgs(model, heaviness, modelDir, dir, join(dir, "input.wav")));
-        } catch (err) {
-          const detail = String(err.stderr || err.message).slice(-600);
-          return json(res, 500, { error: `audio-separator failed for ${model}: ${detail}` });
+        return json(res, 200, await runAudioSeparator(model, wav, heaviness,
+          { timeoutMs: 30 * 60_000 }));
+      } catch (err) {
+        return json(res, err.status || 500, { error: String(err.message || err) });
+      }
+    }
+    // Roadmap #3b job API: long quality runs with progress + cancel.
+    // POST /jobs?model=&heaviness= (WAV body) -> 202 {id,...};
+    // GET /jobs/:id -> status; GET /jobs/:id/result -> stems;
+    // POST /jobs/:id/cancel. One heavy job at a time, queue reported.
+    if (url.pathname === "/jobs" && req.method === "POST") {
+      const model = url.searchParams.get("model") || "";
+      const heaviness = ["eco", "balanced", "max"].includes(url.searchParams.get("heaviness"))
+        ? url.searchParams.get("heaviness") : "eco";
+      if (!isAudioSeparatorModelFile(model)) {
+        return json(res, 501, { error:
+          `Companion jobs run audio-separator models only; ${model} is not one. ` +
+          `Supported: ${Object.keys(AUDIO_SEPARATOR_MODELS).join(", ")}. ` +
+          "Fast native models use /separate." });
+      }
+      if (!(await findAudioSeparator())) {
+        return json(res, 501, { error: AUDIO_SEPARATOR_HINT });
+      }
+      const chunks = []; for await (const c of req) chunks.push(c);
+      const job = createJob(model, heaviness, Buffer.concat(chunks));
+      return json(res, 202, jobStatus(job));
+    }
+    const jobMatch = url.pathname.match(/^\/jobs\/([\w-]+)(\/result|\/cancel)?$/);
+    if (jobMatch) {
+      const job = getJob(jobMatch[1]);
+      if (!job) {
+        return json(res, 404, { error: "Unknown or expired job (results are kept 30 min)." });
+      }
+      if (jobMatch[2] === "/cancel" && req.method === "POST") {
+        return json(res, 200, jobStatus(cancelJob(job.id)));
+      }
+      if (jobMatch[2] === "/result" && req.method === "GET") {
+        if (job.status !== "done") {
+          return json(res, 409, { error: `Job is ${job.status}, no stems yet.`,
+            ...jobStatus(job) });
         }
-        const files = (await readdir(dir)).filter((f) => f.endsWith(".wav") && f !== "input.wav");
-        const stems = [];
-        for (const f of files) {
-          const name = stemNameFromFile(f);
-          if (name) stems.push({ name, wavBase64: (await readFile(join(dir, f))).toString("base64") });
-        }
-        // Stable stem order (catalog order), unknown stems last.
-        stems.sort((a, b) =>
-          (spec.stems.indexOf(a.name) + 1 || 99) - (spec.stems.indexOf(b.name) + 1 || 99));
-        if (!stems.length) return json(res, 500, { error: "Companion separation produced no stems." });
-        return json(res, 200, { stems });
-      } finally { await rm(dir, { recursive: true, force: true }).catch(() => {}); }
+        return json(res, 200, job.result);
+      }
+      if (!jobMatch[2] && req.method === "GET") return json(res, 200, jobStatus(job));
+      return json(res, 405, { error: "Method not allowed for this job route." });
     }
     if (url.pathname === "/youtube/search") {
       const query = (url.searchParams.get("q") || "").trim();
