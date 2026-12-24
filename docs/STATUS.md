@@ -1,4 +1,4 @@
-# out-of-pitch feature status — updated 2026-12-24 IST (v0.7.20 speed bundle; v0.7.19 companion discovery + self-update offer + clean model sizes; v0.7.18 project save/load; v0.7.17 waveform + loop region + native-app wording; v0.7.16 HTDemucs companion; v0.7.15 worker separation)
+# out-of-pitch feature status — updated 2026-12-24 IST (v0.7.21 Voc_FT_4x + cross-origin isolation; v0.7.20 speed bundle; v0.7.19 companion discovery + self-update offer + clean model sizes; v0.7.18 project save/load; v0.7.17 waveform + loop region + native-app wording; v0.7.16 HTDemucs companion; v0.7.15 worker separation)
 
 | # | Feature | Status | % |
 |---|---|---|---|
@@ -22,7 +22,7 @@
 | 18 | Sorted research files + zip | README index + GLOSSARY + zip attached in chat | 100 |
 
 Tests: 192 passing (unit/integration/e2e/perf/regression/features/worker/player/companion-quality/waveform/projects).
-Next wave: roadmap #2 native ORT APK, #3b Mel-Band Kim (needs companion job API), #6b embedded companion in APK, coi-serviceworker. Phone tests pending: project save/load round-trip after app restart, waveform drag/loop + native wording in APK, HTDemucs companion run (demucs import + timing/RAM), worker separation responsiveness/cancel/resume, player Media Session, SCNet eco.
+Next wave: roadmap #2 native ORT APK, #3b Mel-Band Kim (needs companion job API), #6b embedded companion in APK, Phone tests pending: project save/load round-trip after app restart, waveform drag/loop + native wording in APK, HTDemucs companion run (demucs import + timing/RAM), worker separation responsiveness/cancel/resume, player Media Session, SCNet eco.
 | 19 | Companion downloads Android/iPhone/computer | YouTube tab download box | 100 |
 | 20 | Native Android (Capacitor, not RN) | android/ project + CI APK workflow | 80 |
 | 21 | Local vs native companion compute choice | Settings picker + /capabilities + /separate; SCNet native in Termux companion via onnxruntime (bug #7, v0.7.1), browser fallback | 95 |

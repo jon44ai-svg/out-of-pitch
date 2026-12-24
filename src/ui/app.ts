@@ -443,7 +443,11 @@ export class App {
       const runnable = this.catalog.filter((m) => m.task === task && isSelectableSeparation(m));
       return runnable.find((m) => this.readyIds.has(m.id)) ?? runnable[0] ?? chosen;
     }
-    return chosen ?? this.catalog.find((m) => m.task === task && isRunnable(m.engine));
+    // Default suggestion (v0.7.21): Voc_FT 4x — 9 MB, fast, clean
+    // vocals — when Jon has not picked a separation model yet.
+    return chosen
+      ?? (task === "separation" ? this.catalog.find((m) => m.id === "voc-ft-4x") : undefined)
+      ?? this.catalog.find((m) => m.task === task && isRunnable(m.engine));
   }
 
   // ---------- download policy ----------
@@ -716,6 +720,9 @@ export class App {
       this.readyIds.has(chosen.id)
         ? `Downloaded · ${modelSizeLabel(chosen)}`
         : `Size: ${modelSizeLabel(chosen)}`));
+    if (chosen && isRunnable(chosen.engine) && chosen.description) {
+      section.append(el("p", "meta", chosen.description));
+    }
     if (chosen && isCompanionModel(chosen)) {
       section.append(el("p", "meta",
         `${chosen.name} is a companion quality model: separation runs on your companion ` +
@@ -919,7 +926,7 @@ export class App {
         ? " in a worker thread — player and UI stay usable"
         : " on the main thread";
       this.addLog("separation",
-        `transport=${engine.transport}` +
+        `transport=${engine.transport} crossOriginIsolated=${globalThis.crossOriginIsolated ?? false}` +
         (engine.workerCapabilities
           ? ` worker providers=${engine.workerCapabilities.providers.join(",")} wasmThreads=${engine.workerCapabilities.wasmThreads}`
           : ""));

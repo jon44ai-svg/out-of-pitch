@@ -236,6 +236,26 @@ export const SPLEETER_MODELS = {
   },
 };
 export const isSpleeterModelId = (name) => Object.hasOwn(SPLEETER_MODELS, name ?? "");
+
+/**
+ * v0.7.21: Dichroic Voc_FT_4x (KTibow, MIT, 9 MB fp16) runs natively
+ * via mdx_separate.py (onnxruntime XNNPACK/CPU + numpy, no torch).
+ * audio-separator does not know its [1,4,2048,512] dims, so it cannot
+ * go through AUDIO_SEPARATOR_MODELS. PWA sends the catalog model id.
+ * File downloads on first run into models/<model-id>/, sha256-pinned
+ * (verified 2026-12-24 against the HF file + real-graph smoke).
+ */
+export const MDX_NATIVE_MODELS = {
+  "voc-ft-4x": {
+    stems: ["vocals", "accompaniment"],
+    dimF: 2048,
+    dimT: 512,
+    file: { name: "Voc_FT_4x_fp16.onnx", sizeBytes: 9078969,
+      url: "https://huggingface.co/KTibow/Voc_FT_4x/resolve/main/model_fp16.onnx",
+      sha256: "1c6f3f90847d57fb036fe396c13f83610292bbc9ea365e79e6582772e0aea6c1" },
+  },
+};
+export const isMdxNativeModelId = (name) => Object.hasOwn(MDX_NATIVE_MODELS, name ?? "");
 /** Spleeter companion threads by heaviness (eco 2 / balanced 4 / max 6). */
 export const SPLEETER_THREADS = { eco: 2, balanced: 4, max: 6 };
 export const spleeterThreads = (heaviness) => SPLEETER_THREADS[heaviness] ?? SPLEETER_THREADS.balanced;
@@ -550,6 +570,38 @@ async function runSpleeterSeparation(modelId, wavBuffer, heaviness) {
   }
 }
 
+const MDX_INSTALL_HINT =
+  "Voc_FT 4x companion separation needs Python onnxruntime+numpy: Android/Termux " +
+  "`pkg install python-onnxruntime python-numpy` (then restart the companion); " +
+  "computer `pip install onnxruntime numpy`. Or switch Settings > Where separation " +
+  "runs back to This device -- Voc_FT 4x also runs in the browser (slower).";
+
+/** Native MDX separation (Voc_FT_4x); returns {stems, meta}. */
+async function runMdxSeparation(modelId, wavBuffer, heaviness) {
+  const spec = MDX_NATIVE_MODELS[modelId];
+  const { script, python } = await nativePythonOr501("mdx_separate.py", MDX_INSTALL_HINT);
+  const modelPath = await ensureModelFile(join(companionModelDir(), modelId), spec.file);
+  const dir = await makeWorkDir();
+  try {
+    await writeFile(join(dir, "input.wav"), wavBuffer);
+    let stdout;
+    try {
+      ({ stdout } = await run(python, [script, "--model", modelPath,
+        "--dim-f", String(spec.dimF), "--dim-t", String(spec.dimT),
+        "--input", join(dir, "input.wav"), "--output-dir", dir,
+        "--heaviness", heaviness]));
+    } catch (err) {
+      const detail = String(err.stderr || err.message).slice(-600);
+      throw new Error(`Native Voc_FT 4x separation failed: ${detail}`);
+    }
+    console.log(`mdx ${modelId} heaviness=${heaviness} ` +
+      `meta=${JSON.stringify(parseScriptMeta(stdout))}`);
+    return { stems: await readStems(dir, spec.stems), meta: parseScriptMeta(stdout) };
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export const COMPANION_VERSION = (() => {
   try { return readFileSync(join(dirname(fileURLToPath(import.meta.url)), "VERSION"), "utf8").trim(); }
   catch { return "unknown"; }
@@ -578,6 +630,7 @@ const server = createServer(async (req, res) => {
       const engines = [
         scnetPython && "SCNet 4-stem (onnxruntime, native)",
         scnetPython && "Spleeter 2/4-stem (onnxruntime XNNPACK/CPU, native)",
+        scnetPython && "Voc_FT 4x fast vocals (onnxruntime XNNPACK/CPU, native)",
         sep && "audio-separator (native)",
       ].filter(Boolean);
       return json(res, 200, {
@@ -586,6 +639,7 @@ const server = createServer(async (req, res) => {
         separationEngine: engines.join(" + ") || null,
         scnet: !!scnetPython,
         spleeter: !!scnetPython,
+        vocFt4x: !!scnetPython,
         audioSeparator: !!sep,
         // Speed bundle: native thread caps actually in force.
         threads: { companion: COMPANION_THREADS, spleeter: SPLEETER_THREADS },
@@ -615,6 +669,14 @@ const server = createServer(async (req, res) => {
       if (isSpleeterModelId(model)) {
         try {
           return json(res, 200, await runSpleeterSeparation(model, wav, heaviness));
+        } catch (err) {
+          return json(res, err.status || 500, { error: String(err.message || err) });
+        }
+      }
+      // v0.7.21: Voc_FT_4x by catalog model id, native onnxruntime.
+      if (isMdxNativeModelId(model)) {
+        try {
+          return json(res, 200, await runMdxSeparation(model, wav, heaviness));
         } catch (err) {
           return json(res, err.status || 500, { error: String(err.message || err) });
         }

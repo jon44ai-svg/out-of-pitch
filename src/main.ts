@@ -1,4 +1,5 @@
 import { App } from "./ui/app";
+import { COI_RELOAD_KEY, shouldReloadForCoi } from "./runtime/coi";
 import "./styles.css";
 
 const root = document.getElementById("app");
@@ -15,10 +16,28 @@ if ("serviceWorker" in navigator && import.meta.env.PROD) {
   // — which made already-fixed UI bugs look unfixed. Say so, with a reload
   // button, instead of silently lagging a release behind. Never auto-reload:
   // that could kill a running separation/download.
+  // Cross-origin isolation (v0.7.21): the SW adds COOP/COEP headers,
+  // but this document only becomes isolated after a reload under its
+  // control. Reload once per tab session (never loop on browsers that
+  // ignore COEP); multi-thread WASM is the payoff.
+  const maybeReloadForCoi = () => {
+    let already = false;
+    try { already = sessionStorage.getItem(COI_RELOAD_KEY) === "1"; } catch { /* private mode */ }
+    if (shouldReloadForCoi({
+      crossOriginIsolated: globalThis.crossOriginIsolated ?? false,
+      hasController: !!navigator.serviceWorker.controller,
+      alreadyReloaded: already,
+    })) {
+      try { sessionStorage.setItem(COI_RELOAD_KEY, "1"); } catch { /* ignore */ }
+      window.location.reload();
+    }
+  };
+  maybeReloadForCoi();
   const hadController = !!navigator.serviceWorker.controller;
   let bannerShown = false;
   navigator.serviceWorker.addEventListener("controllerchange", () => {
-    if (!hadController || bannerShown) return;
+    if (!hadController) { maybeReloadForCoi(); return; }
+    if (bannerShown) return;
     bannerShown = true;
     const banner = document.createElement("div");
     banner.className = "update-banner";

@@ -1,5 +1,11 @@
 # Termux setup changelog — Jon's realme 11 Pro+ (Dimensity 7050)
 Updated on change. Newest first.
+## 2026-12-24 v0.7.21 Voc_FT_4x companion route
+- Companion VERSION 0.7.21: Voc_FT 4x fast vocals runs natively in
+  the companion (mdx_separate.py, onnxruntime XNNPACK->CPU + numpy, no
+  torch; 9 MB model downloads on first run to
+  ~/.cache/out-of-pitch-companion/models/voc-ft-4x/, sha256-pinned).
+  Update: UPDATE=1 zsh ~/companion-termux.zsh. No new Termux packages.
 ## 2026-12-24 v0.7.20 speed bundle (companion)
 - Companion VERSION 0.7.20: Spleeter 2/4-stem runs natively in the
   companion (spleeter_separate.py, onnxruntime XNNPACK->CPU + numpy, no

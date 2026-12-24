@@ -4,7 +4,25 @@
    network-first — stale-while-revalidate served the previous release's UI
    for a whole session after an update, so fixed bugs still looked broken.
    Hashed JS/CSS assets and the pinned ORT CDN stay cache-first. */
-const CACHE = "out-of-pitch-v13";
+const CACHE = "out-of-pitch-v14";
+/* Cross-origin isolation (v0.7.21, coi-serviceworker pattern): Pages
+   cannot send COOP/COEP, so WASM was pinned to 1 thread. Adding the
+   headers here makes the document crossOriginIsolated after one
+   reload (main.ts), unlocking multi-thread WASM (capabilities.ts:
+   min(4, cores)). COEP credentialless keeps no-cors thumbnails
+   loading and leaves CORS fetches (ORT CDN, HF, companion) alone.
+   Keep in sync with src/runtime/coi.ts (unit-tested there). */
+function withCoi(response) {
+  if (!response || response.type === "opaque" || response.status === 0) return response;
+  const headers = new Headers(response.headers);
+  headers.set("Cross-Origin-Opener-Policy", "same-origin");
+  headers.set("Cross-Origin-Embedder-Policy", "credentialless");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE).then((cache) => cache.addAll(["./", "./index.html", "./manifest.webmanifest", "./icon.svg", "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png", "./apple-touch-icon.png", "./models.csv", "./perf.json"])),
@@ -39,9 +57,9 @@ self.addEventListener("fetch", (event) => {
             const copy = response.clone();
             caches.open(CACHE).then((cache) => cache.put(request, copy));
           }
-          return response;
+          return withCoi(response);
         })
-        .catch(() => caches.match(request).then((cached) => cached || caches.match("./index.html"))),
+        .catch(() => caches.match(request).then((cached) => withCoi(cached) || caches.match("./index.html").then(withCoi))),
     );
     return;
   }
@@ -56,7 +74,7 @@ self.addEventListener("fetch", (event) => {
           return response;
         })
         .catch(() => cached);
-      return cached || network;
+      return withCoi(cached) || network.then(withCoi);
     }),
   );
 });

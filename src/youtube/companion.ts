@@ -160,7 +160,7 @@ export async function fetchCapabilities(companionUrl: string): Promise<Companion
  * mid-separation failure still surfaces as a failure.
  */
 export function isCompanionUnavailable(message: string): boolean {
-  return /not installed|not reachable|onnxruntime is not|needs Python onnxruntime|needs audio-separator|scnet_separate\.py is missing|spleeter_separate\.py is missing|Companion separation failed \(501\)|Failed to fetch|NetworkError/i
+  return /not installed|not reachable|onnxruntime is not|needs Python onnxruntime|needs audio-separator|scnet_separate\.py is missing|spleeter_separate\.py is missing|mdx_separate\.py is missing|Companion separation failed \(501\)|Failed to fetch|NetworkError/i
     .test(message);
 }
 
@@ -173,6 +173,9 @@ export function isCompanionUnavailable(message: string): boolean {
  */
 export function companionModelParam(model: { id: string; engine?: string; files?: { name: string }[] }): string {
   if (model.engine === "spleeter") return model.id;
+  // Voc_FT_4x: companion runs it natively by catalog id (v0.7.21);
+  // its filename alone would hit the audio-separator allowlist 501.
+  if (model.id === "voc-ft-4x") return model.id;
   return model.files?.[0]?.name ?? "UVR-MDX-NET-Inst_HQ_3.onnx";
 }
 
