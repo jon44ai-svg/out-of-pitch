@@ -102,7 +102,17 @@ describe("roadmap #8 companion native route", () => {
     }
   });
 
+  it("public companion copies stay identical", () => {
+    expect(read("public/companion/mdx_separate.py")).toBe(read("companion/mdx_separate.py"));
+    expect(read("public/companion/server.mjs")).toBe(read("companion/server.mjs"));
+  });
+
   it("mdx_separate.py selftest covers KARA_2 lead/backing shapes", () => {
+    try {
+      execFileSync("python3", ["-c", "import numpy"], { stdio: "ignore" });
+    } catch {
+      return; // CI runner has no numpy; selftest runs on VM/phone
+    }
     const out = execFileSync("python3",
       [new URL("../companion/mdx_separate.py", import.meta.url).pathname, "--selftest"],
       { encoding: "utf8", timeout: 120_000 });
