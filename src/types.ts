@@ -132,3 +132,22 @@ export interface AudioFormatOption {
   language?: string;
   original?: boolean;
 }
+
+/** Plain-words stem label: "lead-vocals" -> "Lead vocals". */
+export function stemLabel(name: string): string {
+  const words = name.replace(/[-_]+/g, " ").trim();
+  return words ? words[0].toUpperCase() + words.slice(1) : name;
+}
+
+/**
+ * Picker group by what the model is for (roadmap #8): fast vocals /
+ * vocals / karaoke lead-backing / instrumental / 4-stem. Falls back to
+ * stem shape so imported catalog models group sensibly too.
+ */
+export function modelPurposeGroup(model: Pick<AudioModel, "id" | "stems">): string {
+  if (model.id === "voc-ft-4x" || model.id === "spleeter-2stems-fp16") return "Fast vocals";
+  if (model.stems?.includes("lead-vocals")) return "Karaoke — lead / backing vocals";
+  if (model.id === "uvr-mdx-net-inst-hq-3") return "Instrumental — karaoke backing";
+  if ((model.stems?.length ?? 0) >= 4) return "4-stem — drums / bass / other / vocals";
+  return "Vocals / instrumental";
+}

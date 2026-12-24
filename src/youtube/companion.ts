@@ -171,11 +171,18 @@ export function isCompanionUnavailable(message: string): boolean {
  * (speed bundle: companion-native Spleeter). Other models send their
  * first file name, as before.
  */
+/** Catalog ids companion/server.mjs MDX_NATIVE_MODELS runs natively. */
+export const MDX_NATIVE_IDS = new Set([
+  "voc-ft-4x", "uvr-mdx-net-inst-hq-3", "kim-vocal-2", "uvr-mdxnet-kara-2",
+]);
+
 export function companionModelParam(model: { id: string; engine?: string; files?: { name: string }[] }): string {
   if (model.engine === "spleeter") return model.id;
-  // Voc_FT_4x: companion runs it natively by catalog id (v0.7.21);
-  // its filename alone would hit the audio-separator allowlist 501.
-  if (model.id === "voc-ft-4x") return model.id;
+  // MDX variants the companion runs natively by catalog id (Voc_FT_4x
+  // v0.7.21; Inst HQ 3 / Kim Vocal 2 / KARA 2 roadmap #8 v0.7.23).
+  // An older companion 501s the unknown id and the UI falls back to
+  // the local engine -- update the companion for native speed.
+  if (MDX_NATIVE_IDS.has(model.id)) return model.id;
   return model.files?.[0]?.name ?? "UVR-MDX-NET-Inst_HQ_3.onnx";
 }
 

@@ -4,26 +4,52 @@ import { SegmentedEngine, type ModelFileReader } from "./engine";
 import { createSession, runModel, type OrtSession } from "./ort";
 
 /**
- * MDX-Net complex-spectrogram models, ported from the Grayjay fork:
- * n_fft 7680, hop 1024 @44.1 kHz. Vocals = model output x compensate;
- * accompaniment = mix - vocals (everything above dim_f bins, i.e. the
- * model's frequency ceiling, stays in the accompaniment).
+ * MDX-Net complex-spectrogram models (UVR zoo), hop 1024 @44.1 kHz.
+ * Primary stem = model output x compensate; residual = mix - primary
+ * (everything above dim_f bins, the model's frequency ceiling, stays
+ * in the residual). Parameterised per catalog model id (roadmap #8):
  *
- * v0.7.21: parameterised by catalog model id. UVR Voc_FT is
- * [1,4,3072,256] (~17.6 kHz ceiling); Dichroic Voc_FT_4x (KTibow,
- * MIT, pruned/distilled Voc_FT, 9 MB fp16) is [1,4,2048,512]
- * (~11.8 kHz ceiling, verified config.json + real-graph smoke
- * 2026-12-24: fp32 in/out, finite output).
+ * - uvr-mdx-net-voc-ft:    n_fft 7680, [1,4,3072,256], comp 1.021,
+ *   primary vocals (~17.6 kHz ceiling).
+ * - voc-ft-4x:             n_fft 7680, [1,4,2048,512], comp 1.021,
+ *   primary vocals (~11.8 kHz ceiling; Dichroic/KTibow, MIT, 9 MB).
+ * - uvr-mdx-net-inst-hq-3: n_fft 6144, [1,4,3072,256], comp 1.022,
+ *   primary accompaniment (instrumental-first, full band), residual
+ *   vocals. Verified 2026-12-24: 66,759,214 B, sha256 317554b0...,
+ *   real-graph smoke finite.
+ * - kim-vocal-2:           n_fft 7680, [1,4,3072,256], comp 1.009,
+ *   primary vocals (clean a-cappella). Verified 2026-12-24:
+ *   66,759,214 B, sha256 ce74ef3b..., smoke finite.
+ * - uvr-mdxnet-kara-2:     n_fft 5120, [1,4,2048,256], comp 1.065,
+ *   primary backing-vocals, residual lead-vocals (karaoke split of an
+ *   isolated vocal stem; on a full mix the backing stem also carries
+ *   the instruments). Verified 2026-12-24: 52,786,726 B,
+ *   sha256 bf32e151..., smoke finite.
+ * Params cross-checked vs UVR/audio-separator model data + BVX/musetric
+ * model cards 2026-12-24. Licenses: UVR-team models MIT-with-credit;
+ * Kim_Vocal_2 / KARA_2 no per-file license stated -- download-on-demand
+ * only, credit shown in catalog, never bundled.
  */
-const N_FFT = 7680;
 const HOP = 1024;
-const COMPENSATE = 1.021;
 
-export interface MdxParams { dimF: number; dimT: number; }
+export interface MdxParams {
+  nFft: number; dimF: number; dimT: number; compensate: number;
+  primaryStem: string; residualStem: string;
+}
 export const MDX_PARAMS: Record<string, MdxParams> = {
-  "voc-ft-4x": { dimF: 2048, dimT: 512 },
+  "voc-ft-4x": { nFft: 7680, dimF: 2048, dimT: 512, compensate: 1.021,
+    primaryStem: "vocals", residualStem: "accompaniment" },
+  "uvr-mdx-net-inst-hq-3": { nFft: 6144, dimF: 3072, dimT: 256, compensate: 1.022,
+    primaryStem: "accompaniment", residualStem: "vocals" },
+  "kim-vocal-2": { nFft: 7680, dimF: 3072, dimT: 256, compensate: 1.009,
+    primaryStem: "vocals", residualStem: "accompaniment" },
+  "uvr-mdxnet-kara-2": { nFft: 5120, dimF: 2048, dimT: 256, compensate: 1.065,
+    primaryStem: "backing-vocals", residualStem: "lead-vocals" },
 };
-export const DEFAULT_MDX_PARAMS: MdxParams = { dimF: 3072, dimT: 256 };
+export const DEFAULT_MDX_PARAMS: MdxParams = {
+  nFft: 7680, dimF: 3072, dimT: 256, compensate: 1.021,
+  primaryStem: "vocals", residualStem: "accompaniment",
+};
 export function mdxParamsFor(modelId: string): MdxParams {
   return MDX_PARAMS[modelId] ?? DEFAULT_MDX_PARAMS;
 }
@@ -31,24 +57,21 @@ export function mdxParamsFor(modelId: string): MdxParams {
 class MdxEngine extends SegmentedEngine {
   readonly modelId: string;
   protected readonly segmentSamples: number;
-  private readonly dimF: number;
-  private readonly dimT: number;
+  private readonly params: MdxParams;
 
   constructor(modelId: string, private readonly session: OrtSession) {
     super();
     this.modelId = modelId;
-    const params = mdxParamsFor(modelId);
-    this.dimF = params.dimF;
-    this.dimT = params.dimT;
-    this.segmentSamples = params.dimT * HOP;
+    this.params = mdxParamsFor(modelId);
+    this.segmentSamples = this.params.dimT * HOP;
   }
 
   protected async separateSegment(segment: Float32Array): Promise<Map<string, Float32Array>> {
+    const { nFft, dimF, dimT, compensate } = this.params;
     const frames = segment.length / 2;
-    const paddedLength = (this.dimT - 1) * HOP + N_FFT;
+    const paddedLength = (dimT - 1) * HOP + nFft;
     const channels = deinterleave(segment, paddedLength);
-    const specs = channels.map((ch) => stft(ch, N_FFT, HOP));
-    const { dimF, dimT } = this;
+    const specs = channels.map((ch) => stft(ch, nFft, HOP));
     const input = new Float32Array(4 * dimF * dimT);
     for (let ch = 0; ch < 2; ch++) {
       for (let frame = 0; frame < dimT; frame++) {
@@ -62,39 +85,42 @@ class MdxEngine extends SegmentedEngine {
     }
     const output = await runModel(this.session, input, [1, 4, dimF, dimT]);
     if (output.length < input.length) throw new Error("MDX model returned unexpected output size.");
-    const vocalChannels: Float32Array[] = [];
-    const accompChannels: Float32Array[] = [];
+    const primaryChannels: Float32Array[] = [];
+    const residualChannels: Float32Array[] = [];
     for (let ch = 0; ch < 2; ch++) {
-      const vocalSpec: Float32Array[] = [];
-      const accompSpec: Float32Array[] = [];
+      const primarySpec: Float32Array[] = [];
+      const residualSpec: Float32Array[] = [];
       for (let frame = 0; frame < dimT; frame++) {
         const spec = specs[ch][frame];
-        const vSpec = new Float32Array((N_FFT / 2 + 1) * 2);
-        const aSpec = new Float32Array((N_FFT / 2 + 1) * 2);
-        for (let bin = 0; bin <= N_FFT / 2; bin++) {
+        const pSpec = new Float32Array((nFft / 2 + 1) * 2);
+        const rSpec = new Float32Array((nFft / 2 + 1) * 2);
+        for (let bin = 0; bin <= nFft / 2; bin++) {
           const mixRe = spec ? spec[bin * 2] : 0;
           const mixIm = spec ? spec[bin * 2 + 1] : 0;
-          let vocRe = 0;
-          let vocIm = 0;
+          let priRe = 0;
+          let priIm = 0;
           if (bin < dimF) {
-            vocRe = output[((ch * 2) * dimF + bin) * dimT + frame] * COMPENSATE;
-            vocIm = output[((ch * 2 + 1) * dimF + bin) * dimT + frame] * COMPENSATE;
+            priRe = output[((ch * 2) * dimF + bin) * dimT + frame] * compensate;
+            priIm = output[((ch * 2 + 1) * dimF + bin) * dimT + frame] * compensate;
           }
-          vSpec[bin * 2] = vocRe;
-          vSpec[bin * 2 + 1] = vocIm;
-          aSpec[bin * 2] = mixRe - vocRe;
-          aSpec[bin * 2 + 1] = mixIm - vocIm;
+          pSpec[bin * 2] = priRe;
+          pSpec[bin * 2 + 1] = priIm;
+          rSpec[bin * 2] = mixRe - priRe;
+          rSpec[bin * 2 + 1] = mixIm - priIm;
         }
-        vocalSpec.push(vSpec);
-        accompSpec.push(aSpec);
+        primarySpec.push(pSpec);
+        residualSpec.push(rSpec);
       }
-      vocalChannels.push(istft(vocalSpec, N_FFT, HOP, this.segmentSamples));
-      accompChannels.push(istft(accompSpec, N_FFT, HOP, this.segmentSamples));
+      primaryChannels.push(istft(primarySpec, nFft, HOP, this.segmentSamples));
+      residualChannels.push(istft(residualSpec, nFft, HOP, this.segmentSamples));
     }
-    return new Map([
-      ["vocals", interleave(vocalChannels[0], vocalChannels[1], frames)],
-      ["accompaniment", interleave(accompChannels[0], accompChannels[1], frames)],
-    ]);
+    // Residual first when it is the headline stem (lead vocals, vocals
+    // from an instrumental-first model) so mixer order reads naturally.
+    const primary = interleave(primaryChannels[0], primaryChannels[1], frames);
+    const residual = interleave(residualChannels[0], residualChannels[1], frames);
+    return this.params.residualStem === "accompaniment"
+      ? new Map([[this.params.primaryStem, primary], [this.params.residualStem, residual]])
+      : new Map([[this.params.residualStem, residual], [this.params.primaryStem, primary]]);
   }
 
   async dispose(): Promise<void> {

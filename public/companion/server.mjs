@@ -238,21 +238,50 @@ export const SPLEETER_MODELS = {
 export const isSpleeterModelId = (name) => Object.hasOwn(SPLEETER_MODELS, name ?? "");
 
 /**
- * v0.7.21: Dichroic Voc_FT_4x (KTibow, MIT, 9 MB fp16) runs natively
- * via mdx_separate.py (onnxruntime XNNPACK/CPU + numpy, no torch).
- * audio-separator does not know its [1,4,2048,512] dims, so it cannot
- * go through AUDIO_SEPARATOR_MODELS. PWA sends the catalog model id.
+ * MDX variants run natively via mdx_separate.py (onnxruntime
+ * XNNPACK/CPU + numpy, no torch): Voc_FT_4x (v0.7.21, dims unknown to
+ * audio-separator) plus Inst HQ 3 / Kim Vocal 2 / KARA 2 (roadmap #8,
+ * v0.7.23 -- native route avoids the torch/audio-separator stack and
+ * gives honest lead/backing stem names). PWA sends the catalog id.
  * File downloads on first run into models/<model-id>/, sha256-pinned
  * (verified 2026-12-24 against the HF file + real-graph smoke).
  */
 export const MDX_NATIVE_MODELS = {
   "voc-ft-4x": {
     stems: ["vocals", "accompaniment"],
-    dimF: 2048,
-    dimT: 512,
+    primaryStem: "vocals", residualStem: "accompaniment",
+    nFft: 7680, dimF: 2048, dimT: 512, compensate: 1.021,
     file: { name: "Voc_FT_4x_fp16.onnx", sizeBytes: 9078969,
       url: "https://huggingface.co/KTibow/Voc_FT_4x/resolve/main/model_fp16.onnx",
       sha256: "1c6f3f90847d57fb036fe396c13f83610292bbc9ea365e79e6582772e0aea6c1" },
+  },
+  // Roadmap #8 (v0.7.23): UVR MDX variants, verified 2026-12-24
+  // (download size/sha256 + real-graph smoke on VM). Download-on-demand
+  // onto the user's own companion; never bundled/hosted. Kim Vocal 2
+  // and KARA 2 have no per-file license stated (UVR zoo, credit UVR).
+  "uvr-mdx-net-inst-hq-3": {
+    stems: ["vocals", "accompaniment"],
+    primaryStem: "accompaniment", residualStem: "vocals",
+    nFft: 6144, dimF: 3072, dimT: 256, compensate: 1.022,
+    file: { name: "UVR-MDX-NET-Inst_HQ_3.onnx", sizeBytes: 66759214,
+      url: "https://huggingface.co/nomadkaraoke/public_uvr_models/resolve/main/UVR-MDX-NET-Inst_HQ_3.onnx",
+      sha256: "317554b07fe1ea5279a77f2b1520a41ea4b93432560c4ffd08792c30fddf9adc" },
+  },
+  "kim-vocal-2": {
+    stems: ["vocals", "accompaniment"],
+    primaryStem: "vocals", residualStem: "accompaniment",
+    nFft: 7680, dimF: 3072, dimT: 256, compensate: 1.009,
+    file: { name: "Kim_Vocal_2.onnx", sizeBytes: 66759214,
+      url: "https://huggingface.co/nomadkaraoke/public_uvr_models/resolve/main/Kim_Vocal_2.onnx",
+      sha256: "ce74ef3b6a6024ce44211a07be9cf8bc6d87728cc852a68ab34eb8e58cde9c8b" },
+  },
+  "uvr-mdxnet-kara-2": {
+    stems: ["lead-vocals", "backing-vocals"],
+    primaryStem: "backing-vocals", residualStem: "lead-vocals",
+    nFft: 5120, dimF: 2048, dimT: 256, compensate: 1.065,
+    file: { name: "UVR_MDXNET_KARA_2.onnx", sizeBytes: 52786726,
+      url: "https://huggingface.co/nomadkaraoke/public_uvr_models/resolve/main/UVR_MDXNET_KARA_2.onnx",
+      sha256: "bf32e15105a09c0f7dddd2b67346146334d6f3ecb399ed7638eba2ab07cbf5f4" },
   },
 };
 export const isMdxNativeModelId = (name) => Object.hasOwn(MDX_NATIVE_MODELS, name ?? "");
@@ -571,12 +600,12 @@ async function runSpleeterSeparation(modelId, wavBuffer, heaviness) {
 }
 
 const MDX_INSTALL_HINT =
-  "Voc_FT 4x companion separation needs Python onnxruntime+numpy: Android/Termux " +
+  "MDX companion separation needs Python onnxruntime+numpy: Android/Termux " +
   "`pkg install python-onnxruntime python-numpy` (then restart the companion); " +
   "computer `pip install onnxruntime numpy`. Or switch Settings > Where separation " +
-  "runs back to This device -- Voc_FT 4x also runs in the browser (slower).";
+  "runs back to This device -- these MDX models also run in the browser (slower).";
 
-/** Native MDX separation (Voc_FT_4x); returns {stems, meta}. */
+/** Native MDX separation (MDX_NATIVE_MODELS); returns {stems, meta}. */
 async function runMdxSeparation(modelId, wavBuffer, heaviness) {
   const spec = MDX_NATIVE_MODELS[modelId];
   const { script, python } = await nativePythonOr501("mdx_separate.py", MDX_INSTALL_HINT);
@@ -588,11 +617,13 @@ async function runMdxSeparation(modelId, wavBuffer, heaviness) {
     try {
       ({ stdout } = await run(python, [script, "--model", modelPath,
         "--dim-f", String(spec.dimF), "--dim-t", String(spec.dimT),
+        "--n-fft", String(spec.nFft), "--compensate", String(spec.compensate),
+        "--primary-stem", spec.primaryStem, "--residual-stem", spec.residualStem,
         "--input", join(dir, "input.wav"), "--output-dir", dir,
         "--heaviness", heaviness]));
     } catch (err) {
       const detail = String(err.stderr || err.message).slice(-600);
-      throw new Error(`Native Voc_FT 4x separation failed: ${detail}`);
+      throw new Error(`Native MDX separation (${modelId}) failed: ${detail}`);
     }
     console.log(`mdx ${modelId} heaviness=${heaviness} ` +
       `meta=${JSON.stringify(parseScriptMeta(stdout))}`);
@@ -630,7 +661,7 @@ const server = createServer(async (req, res) => {
       const engines = [
         scnetPython && "SCNet 4-stem (onnxruntime, native)",
         scnetPython && "Spleeter 2/4-stem (onnxruntime XNNPACK/CPU, native)",
-        scnetPython && "Voc_FT 4x fast vocals (onnxruntime XNNPACK/CPU, native)",
+        scnetPython && "MDX vocals/karaoke/instrumental (onnxruntime XNNPACK/CPU, native)",
         sep && "audio-separator (native)",
       ].filter(Boolean);
       return json(res, 200, {
@@ -673,7 +704,7 @@ const server = createServer(async (req, res) => {
           return json(res, err.status || 500, { error: String(err.message || err) });
         }
       }
-      // v0.7.21: Voc_FT_4x by catalog model id, native onnxruntime.
+      // MDX variants by catalog model id, native onnxruntime.
       if (isMdxNativeModelId(model)) {
         try {
           return json(res, 200, await runMdxSeparation(model, wav, heaviness));

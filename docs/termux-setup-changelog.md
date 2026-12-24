@@ -1,4 +1,14 @@
 # Termux setup changelog — Jon's realme 11 Pro+ (Dimensity 7050)
+
+## 2026-12-24 v0.7.23 (roadmap #8 MDX variants + KARA_2)
+- Companion 0.7.23: mdx_separate.py parameterised (n_fft/compensate/
+  primary+residual stems); Inst HQ 3, Kim Vocal 2, KARA 2 run natively
+  via python-onnxruntime+numpy (no torch/audio-separator), models
+  download on first run into models/<id>/ sha256-pinned (63.7/63.7/
+  50.3 MiB). No new Termux packages. Update: UPDATE=1 zsh
+  ~/companion-termux.zsh. Old companion 501s the new model ids and the
+  app falls back to local separation.
+
 Updated on change. Newest first.
 ## 2026-12-24 v0.7.21 Voc_FT_4x companion route
 - Companion VERSION 0.7.21: Voc_FT 4x fast vocals runs natively in

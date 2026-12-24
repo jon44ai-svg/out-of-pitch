@@ -37,9 +37,9 @@ describe("Voc_FT_4x catalog + engine params", () => {
   });
 
   it("mdx params: 2048x512 for Voc_FT_4x, 3072x256 default Voc_FT", () => {
-    expect(mdxParamsFor("voc-ft-4x")).toEqual({ dimF: 2048, dimT: 512 });
-    expect(mdxParamsFor("uvr-mdx-net-voc-ft")).toEqual({ dimF: 3072, dimT: 256 });
-    expect(mdxParamsFor("anything-else")).toEqual({ dimF: 3072, dimT: 256 });
+    expect(mdxParamsFor("voc-ft-4x")).toMatchObject({ dimF: 2048, dimT: 512 });
+    expect(mdxParamsFor("uvr-mdx-net-voc-ft")).toMatchObject({ dimF: 3072, dimT: 256 });
+    expect(mdxParamsFor("anything-else")).toMatchObject({ dimF: 3072, dimT: 256 });
   });
 });
 

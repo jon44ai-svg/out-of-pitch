@@ -11,7 +11,7 @@ import {
   saveImportedCsv, saveSettings, setActiveModel, type Settings,
 } from "../storage/modelStore";
 import type { AudioFormatOption, AudioModel, ModelTask, SourceAudio, Stem } from "../types";
-import { cleanModelNote, hasKnownSize, modelSizeLabel, sizeLabel, totalSizeBytes } from "../types";
+import { cleanModelNote, hasKnownSize, modelPurposeGroup, modelSizeLabel, sizeLabel, stemLabel, totalSizeBytes } from "../types";
 import {
   AudioLibrary, loadSelectedSongId, saveSelectedSongId, type SavedSong,
 } from "../storage/audioLibrary";
@@ -772,7 +772,12 @@ export class App {
     // 2) Model selector — switching it must never clear the song/stems.
     section.append(el("h3", "", "2 · Separation model"));
     const separationModels = this.catalog.filter((m) => m.task === "separation");
-    const runnable = separationModels.filter((m) => isRunnable(m.engine));
+    const groupOrder = ["Fast vocals", "Vocals / instrumental",
+      "Karaoke — lead / backing vocals", "Instrumental — karaoke backing",
+      "4-stem — drums / bass / other / vocals"];
+    const runnable = separationModels.filter((m) => isRunnable(m.engine))
+      .sort((a, b) => groupOrder.indexOf(modelPurposeGroup(a)) -
+        groupOrder.indexOf(modelPurposeGroup(b)));
     const companionQuality = separationModels.filter((m) => isCompanionModel(m));
     const pending = separationModels.filter((m) => !isSelectableSeparation(m));
     const active = this.activeModel("separation");
@@ -789,8 +794,8 @@ export class App {
         ...runnable.map((model) => ({
           value: model.id,
           label: model.name,
-          hint: `${modelSizeLabel(model)}${model.stems?.length ? ` · ${model.stems.join("/")}` : ""}${this.readyIds.has(model.id) ? " · downloaded" : ""}`,
-          group: this.words.worksGroup,
+          hint: `${modelSizeLabel(model)}${model.stems?.length ? ` · ${model.stems.map(stemLabel).join("/")}` : ""}${this.readyIds.has(model.id) ? " · downloaded" : ""}`,
+          group: `${this.words.worksGroup} · ${modelPurposeGroup(model)}`,
         })),
         ...companionQuality.map((model) => ({
           value: model.id,
@@ -945,7 +950,7 @@ export class App {
         this.currentProjectId = null;
         this.projectNameDraft = null;
         if (this.player.state !== "playing") void this.player.setMode("stems");
-        this.status = `Stems ready from companion: ${stems.map((x) => x.name).join(", ")}` +
+        this.status = `Stems ready from companion: ${stems.map((x) => stemLabel(x.name)).join(", ")}` +
           (meta?.provider ? ` (${meta.provider}, ${meta.threads} threads` +
             (meta.segmentMsMedian ? `, ${meta.segmentMsMedian}ms/segment` : "") + ")" : "") + ".";
         this.addLog("separation", `companion done ${model.name}` +
@@ -1102,7 +1107,7 @@ export class App {
         this.currentProjectId = null;
         this.projectNameDraft = null;
       if (this.player.state !== "playing") void this.player.setMode("stems");
-      this.status = `Stems ready: ${stems.map((s) => s.name).join(", ")}. Pitch each one below.`;
+      this.status = `Stems ready: ${stems.map((s) => stemLabel(s.name)).join(", ")}. Pitch each one below.`;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       // Cancelling is not a failure; and translate ORT's cryptic
@@ -1245,7 +1250,7 @@ export class App {
     if (this.settings.showResourceMonitor) wrap.append(this.resourceMonitor());
     for (const state of this.stems) {
       const row = el("div", "stem-row");
-      row.append(el("strong", "", state.stem.name));
+      row.append(el("strong", "", stemLabel(state.stem.name)));
       const pitch = el("input");
       pitch.type = "range";
       pitch.min = "-12";

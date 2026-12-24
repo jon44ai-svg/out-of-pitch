@@ -1,11 +1,11 @@
-# out-of-pitch feature status — updated 2026-12-24 IST (v0.7.21 Voc_FT_4x + cross-origin isolation; v0.7.20 speed bundle; v0.7.19 companion discovery + self-update offer + clean model sizes; v0.7.18 project save/load; v0.7.17 waveform + loop region + native-app wording; v0.7.16 HTDemucs companion; v0.7.15 worker separation)
+# out-of-pitch feature status — updated 2026-12-24 IST (v0.7.23 roadmap #8 MDX variants + KARA_2; v0.7.22 key/BPM/tempo; v0.7.21 Voc_FT_4x + COI; v0.7.20 speed bundle; v0.7.19 companion discovery + self-update; v0.7.18 projects; v0.7.17 waveform; v0.7.16 HTDemucs; v0.7.15 worker)
 
 | # | Feature | Status | % |
 |---|---|---|---|
 | 1 | Search autocomplete | companion /youtube/suggest + debounced UI; needs companion update on phone | 90 |
 | 2 | Audio library separate page | Songs tab, separate from Models tab, search/select/delete | 100 |
 | 3 | Reset sliders | per-stem Reset + Reset all | 100 |
-| 4 | More models | +8 catalogued; SCNet + SCNet-large engines wired v0.7.0 (Option A), MDX variants/KARA_2 next | 70 |
+| 4 | More models | +8 catalogued; SCNet + SCNet-large engines wired v0.7.0 (Option A), MDX variants + KARA_2 wired v0.7.23 (Inst HQ 3, Kim Vocal 2, lead/backing) | 70 |
 | 5 | Why step-4 slow | diagnosed: main-thread DSP, MDX Bluestein, 1-thread WASM — perf-3x-plan.md | 100 |
 | 6 | Mute/unmute + detach/attach | in mixer; detached excluded from play/mix | 100 |
 | 7 | Customization export/import settings | Settings > Export | 100 |
@@ -21,7 +21,7 @@
 | 17 | Medium articles | medium-lessons.md (9 sources) | 100 |
 | 18 | Sorted research files + zip | README index + GLOSSARY + zip attached in chat | 100 |
 
-Tests: 230 passing (unit/integration/e2e/perf/regression/features/worker/player/companion-quality/waveform/projects).
+Tests: 238 passing (unit/integration/e2e/perf/regression/features/worker/player/companion-quality/waveform/projects).
 Next wave: roadmap #2 native ORT APK, #3b Mel-Band Kim (needs companion job API), #6b embedded companion in APK, Phone tests pending: project save/load round-trip after app restart, waveform drag/loop + native wording in APK, HTDemucs companion run (demucs import + timing/RAM), worker separation responsiveness/cancel/resume, player Media Session, SCNet eco.
 | 19 | Companion downloads Android/iPhone/computer | YouTube tab download box | 100 |
 | 20 | Native Android (Capacitor, not RN) | android/ project + CI APK workflow | 80 |
