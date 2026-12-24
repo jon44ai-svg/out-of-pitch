@@ -6,7 +6,7 @@ import { mdxParamsFor, type MdxParams } from "./mdx";
 /**
  * Roadmap #2: native ORT separation in the APK. Whole-job: the song
  * WAV is staged to app storage in chunks, Java runs the model
- * (slice 1 Spleeter, slice 2 MDX-Net; STFT/iSTFT + ORT Android
+ * (slice 1 Spleeter, slice 2 MDX-Net, slice 3 SCNet; STFT/iSTFT + ORT Android
  * XNNPACK, foreground service with progress/Cancel), stem WAVs are
  * read back in chunks. No per-segment tensor traffic over the
  * Capacitor bridge. Any native failure (except user cancel) falls
@@ -29,7 +29,7 @@ export interface NativeMdxDescriptor {
 }
 
 export interface NativePlugin {
-  capabilities(): Promise<{ available: boolean; nativeSpleeter?: boolean; nativeMdx?: boolean }>;
+  capabilities(): Promise<{ available: boolean; nativeSpleeter?: boolean; nativeMdx?: boolean; nativeScnet?: boolean }>;
   stageBegin(opts: { jobId: string }): Promise<unknown>;
   stageChunk(opts: { jobId: string; base64: string }): Promise<unknown>;
   separateSpleeter(opts: {
@@ -49,6 +49,17 @@ export interface NativePlugin {
     params: MdxParams;
     threads: number;
     overlapFraction: number;
+  }): Promise<{
+    stems: { name: string; path: string; sizeBytes: number }[];
+    provider: string;
+    threads: number;
+    segmentMsMedian: number;
+  }>;
+  separateScnet(opts: {
+    jobId: string;
+    model: NativeStemDescriptor;
+    threads: number;
+    stepFraction: number;
   }): Promise<{
     stems: { name: string; path: string; sizeBytes: number }[];
     provider: string;
@@ -77,7 +88,7 @@ export function nativePlugin(target: unknown = globalThis): NativePlugin | null 
 }
 
 /**
- * Routing: native only in the APK, only Spleeter/MDX (slices 1-2),
+ * Routing: native only in the APK, only Spleeter/MDX/SCNet (slices 1-3),
  * never for a checkpoint resume (native has no segment checkpoints),
  * and only when the user picked "native" or hasn't explicitly picked
  * a mode (auto prefers native; explicit "local" means web engine).
@@ -90,7 +101,7 @@ export function shouldUseNative(opts: {
   resume: boolean;
 }): boolean {
   if (!opts.nativeApp || opts.resume) return false;
-  if (opts.engineKey !== "spleeter" && opts.engineKey !== "mdx") return false;
+  if (opts.engineKey !== "spleeter" && opts.engineKey !== "mdx" && opts.engineKey !== "scnet") return false;
   if (opts.computeMode === "native") return true;
   return opts.computeMode === "local" && !opts.computeModeExplicit;
 }
@@ -127,6 +138,28 @@ export function mdxDescriptor(model: AudioModel): NativeMdxDescriptor {
       sizeBytes: file.sizeBytes,
     },
     params: mdxParamsFor(model.id),
+  };
+}
+
+/** SCNet graph stem order; catalog must agree (scnet.ts check). */
+export const SCNET_NATIVE_STEMS = ["drums", "bass", "other", "vocals"] as const;
+
+/** Single-file SCNet descriptor (int8 + large share the pipeline). */
+export function scnetDescriptor(model: AudioModel): NativeStemDescriptor {
+  if (model.stems?.length && model.stems.join("|") !== SCNET_NATIVE_STEMS.join("|")) {
+    throw new Error(
+      `${model.name}: catalog stems (${model.stems.join("|")}) do not match SCNet graph order (${SCNET_NATIVE_STEMS.join("|")}).`,
+    );
+  }
+  const file = model.files.find((f) => f.name.endsWith(".onnx")) ?? model.files[0];
+  if (!file) throw new Error(`${model.name}: no model file in catalog.`);
+  return {
+    name: model.id,
+    modelId: model.id,
+    file: file.name,
+    url: file.url,
+    sha256: file.sha256 ?? "",
+    sizeBytes: file.sizeBytes,
   };
 }
 
@@ -220,7 +253,12 @@ export class NativeEngine implements SeparationEngine {
       }
       options?.onPhase?.("separating");
       const threads = Math.max(1, Math.min(6, perf.threads || 4));
-      const result = this.model.engine === "mdx"
+      const result = this.model.engine === "scnet"
+        ? await this.plugin.separateScnet({
+            jobId, model: scnetDescriptor(this.model),
+            threads, stepFraction: perf.stepFraction,
+          })
+        : this.model.engine === "mdx"
         ? await this.plugin.separateMdx({
             jobId, ...mdxDescriptor(this.model),
             threads, overlapFraction: perf.overlapFraction,

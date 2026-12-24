@@ -274,11 +274,11 @@ final class NativeMdx {
         return result;
     }
 
-    private interface FrameTask {
+    interface FrameTask {
         void run(int task) throws Exception;
     }
 
-    private static void runFrames(ExecutorService pool, int count, FrameTask task)
+    static void runFrames(ExecutorService pool, int count, FrameTask task)
             throws Exception {
         CountDownLatch latch = new CountDownLatch(count);
         AtomicReference<Exception> failure = new AtomicReference<>();

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   NativeOrFallbackEngine, NativeSpleeterEngine, base64ToBytes, bytesToBase64,
-  mdxDescriptor, nativePlugin, parseWav16, shouldUseNative, stemDescriptors,
+  mdxDescriptor, nativePlugin, parseWav16, scnetDescriptor, shouldUseNative, stemDescriptors,
   type NativePlugin,
 } from "../src/engines/native";
 import { encodeWav } from "../src/audio/audio";
@@ -29,7 +29,7 @@ describe("native routing (roadmap #2)", () => {
     expect(shouldUseNative({ ...base, computeMode: "companion" })).toBe(false);
     expect(shouldUseNative({ ...base, resume: true })).toBe(false);
     expect(shouldUseNative({ ...base, nativeApp: false })).toBe(false);
-    expect(shouldUseNative({ ...base, engineKey: "scnet" })).toBe(false);
+    expect(shouldUseNative({ ...base, engineKey: "htdemucs" })).toBe(false);
   });
   it("auto/native prefers native for MDX in the APK (slice 2)", () => {
     expect(shouldUseNative({ ...base, engineKey: "mdx" })).toBe(true);
@@ -39,6 +39,16 @@ describe("native routing (roadmap #2)", () => {
       computeModeExplicit: true })).toBe(false);
     expect(shouldUseNative({ ...base, engineKey: "mdx",
       computeMode: "companion" })).toBe(false);
+  });
+  it("auto/native prefers native for SCNet in the APK (slice 3)", () => {
+    expect(shouldUseNative({ ...base, engineKey: "scnet" })).toBe(true);
+    expect(shouldUseNative({ ...base, engineKey: "scnet", computeMode: "native",
+      computeModeExplicit: true })).toBe(true);
+    expect(shouldUseNative({ ...base, engineKey: "scnet",
+      computeModeExplicit: true })).toBe(false);
+    expect(shouldUseNative({ ...base, engineKey: "scnet",
+      computeMode: "companion" })).toBe(false);
+    expect(shouldUseNative({ ...base, engineKey: "scnet", resume: true })).toBe(false);
   });
   it("plugin absent outside the APK shell", () => {
     expect(nativePlugin({})).toBeNull();
@@ -71,7 +81,7 @@ describe("native WAV + base64 helpers", () => {
 function fakePlugin(overrides: Partial<NativePlugin> = {}): NativePlugin {
   const staged: number[] = [];
   return {
-    capabilities: async () => ({ available: true, nativeSpleeter: true, nativeMdx: true }),
+    capabilities: async () => ({ available: true, nativeSpleeter: true, nativeMdx: true, nativeScnet: true }),
     stageBegin: async () => ({}),
     stageChunk: async ({ base64 }) => { staged.push(base64ToBytes(base64).length); return {}; },
     separateSpleeter: async () => ({
@@ -87,6 +97,15 @@ function fakePlugin(overrides: Partial<NativePlugin> = {}): NativePlugin {
         { name: "accompaniment", path: "/a.wav", sizeBytes: 0 },
       ],
       provider: "xnnpack", threads: 6, segmentMsMedian: 500,
+    }),
+    separateScnet: async () => ({
+      stems: [
+        { name: "drums", path: "/d.wav", sizeBytes: 0 },
+        { name: "bass", path: "/b.wav", sizeBytes: 0 },
+        { name: "other", path: "/o.wav", sizeBytes: 0 },
+        { name: "vocals", path: "/v.wav", sizeBytes: 0 },
+      ],
+      provider: "xnnpack", threads: 4, segmentMsMedian: 4000,
     }),
     cancel: async () => ({}),
     readChunk: async () => ({ base64: "", bytesRead: 0 }),
@@ -183,6 +202,50 @@ describe("native engine + fallback", () => {
       { perf: { overlapFraction: 1, stepFraction: 0.25, dutyCycleMs: 0, threads: 8 } });
     expect(stems[0].name).toBe("vocals");
     expect(seen).toEqual({ threads: 6, dimT: 512 });
+  });
+
+  it("scnet descriptor carries catalog file/sha and rejects wrong stem order", () => {
+    const scnet = {
+      id: "scnet-int8", name: "SCNet", engine: "scnet",
+      stems: ["drums", "bass", "other", "vocals"],
+      files: [{ name: "scnet.int8.onnx", url: "https://x/s", sizeBytes: 12900277,
+        sha256: "98228931494151762a1c4ab1ec7899a894b1f81fd4a509921a9d2f9bacc50845" }],
+    } as unknown as AudioModel;
+    expect(scnetDescriptor(scnet)).toMatchObject({
+      modelId: "scnet-int8", file: "scnet.int8.onnx", sizeBytes: 12900277 });
+    const wrong = { ...scnet, stems: ["vocals", "drums", "bass", "other"] } as unknown as AudioModel;
+    expect(() => scnetDescriptor(wrong)).toThrow("graph order");
+  });
+
+  it("native SCNet engine routes to separateScnet with perf stepFraction", async () => {
+    const stemWav = new Uint8Array(
+      await encodeWav(new Float32Array(4410 * 2).fill(0.1), 44100).arrayBuffer());
+    let seen: { threads: number; stepFraction: number; file: string } | null = null;
+    const plugin = fakePlugin({
+      separateScnet: async (opts) => {
+        seen = { threads: opts.threads, stepFraction: opts.stepFraction,
+          file: opts.model.file };
+        return {
+          stems: [{ name: "vocals", path: "/v.wav", sizeBytes: stemWav.length }],
+          provider: "xnnpack", threads: opts.threads, segmentMsMedian: 4000,
+        };
+      },
+      readChunk: async ({ offset, length }) => {
+        const slice = stemWav.subarray(offset, offset + length);
+        return { base64: bytesToBase64(slice), bytesRead: slice.length };
+      },
+    });
+    const scnet = {
+      id: "scnet-large-int8", name: "SCNet-large", engine: "scnet",
+      stems: ["drums", "bass", "other", "vocals"],
+      files: [{ name: "scnet-large.int8.onnx", url: "https://x/s", sizeBytes: 45082486 }],
+    } as unknown as AudioModel;
+    const engine = new NativeSpleeterEngine(scnet, plugin);
+    const stems = await engine.separate(new Float32Array(4410 * 2), 44100,
+      () => undefined, undefined,
+      { perf: { overlapFraction: 0.5, stepFraction: 0.5, dutyCycleMs: 30, threads: 1 } });
+    expect(stems[0].name).toBe("vocals");
+    expect(seen).toEqual({ threads: 1, stepFraction: 0.5, file: "scnet-large.int8.onnx" });
   });
 
   it("cancel does not fall back", async () => {

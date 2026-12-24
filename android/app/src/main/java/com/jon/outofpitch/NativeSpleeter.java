@@ -252,7 +252,7 @@ final class NativeSpleeter {
     }
 
     /** Iterative radix-2 FFT, same convention as stft.ts (inverse scales 1/n). */
-    private static void fft(double[] re, double[] im, boolean inverse) {
+    static void fft(double[] re, double[] im, boolean inverse) {
         int n = re.length;
         for (int i = 1, j = 0; i < n; i++) {
             int bit = n >> 1;

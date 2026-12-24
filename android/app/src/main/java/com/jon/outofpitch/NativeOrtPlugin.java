@@ -56,6 +56,7 @@ public class NativeOrtPlugin extends Plugin {
         ret.put("providers", "xnnpack,cpu");
         ret.put("nativeSpleeter", true);
         ret.put("nativeMdx", true);
+        ret.put("nativeScnet", true);
         call.resolve(ret);
     }
 
@@ -147,6 +148,30 @@ public class NativeOrtPlugin extends Plugin {
             return new NativeMdx(params).separate(
                     new File(dir, "input.wav"), modelFile,
                     new File(dir, "stems"), threads, overlapFraction, cancelled,
+                    progressListener(jobId));
+        });
+    }
+
+    @PluginMethod
+    public void separateScnet(PluginCall call) {
+        String jobId = call.getString("jobId");
+        JSObject model = call.getObject("model");
+        if (jobId == null || model == null) {
+            call.reject("jobId/model required");
+            return;
+        }
+        int threads = Math.max(1, Math.min(6, call.getInt("threads", 4)));
+        double stepFraction = call.getDouble("stepFraction", 0.25);
+        runJob(call, jobId, threads, "Separating (native)", cancelled -> {
+            File modelFile = ensureModelFile(
+                    model.getString("modelId"), model.getString("file"),
+                    model.getString("url"),
+                    model.optString("sha256", ""),
+                    model.optLong("sizeBytes", 0), cancelled);
+            File dir = jobDir(jobId);
+            return new NativeScnet().separate(
+                    new File(dir, "input.wav"), modelFile,
+                    new File(dir, "stems"), threads, stepFraction, cancelled,
                     progressListener(jobId));
         });
     }
