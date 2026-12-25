@@ -4,7 +4,7 @@
    network-first — stale-while-revalidate served the previous release's UI
    for a whole session after an update, so fixed bugs still looked broken.
    Hashed JS/CSS assets and the pinned ORT CDN stay cache-first. */
-const CACHE = "out-of-pitch-v26";
+const CACHE = "out-of-pitch-v27";
 /* Cross-origin isolation (v0.7.21, coi-serviceworker pattern): Pages
    cannot send COOP/COEP, so WASM was pinned to 1 thread. Adding the
    headers here makes the document crossOriginIsolated after one

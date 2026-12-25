@@ -941,10 +941,12 @@ export class App {
       const runnable = this.catalog.filter((m) => m.task === task && isSelectableSeparation(m));
       return runnable.find((m) => this.readyIds.has(m.id)) ?? runnable[0] ?? chosen;
     }
-    // Default suggestion (v0.7.21): Voc_FT 4x — 9 MB, fast, clean
-    // vocals — when Jon has not picked a separation model yet.
+    // Default suggestion (v0.7.38): Kim Vocal 2 — cleanest native
+    // vocals. Voc_FT_4x (pruned, treble cut ~11.8 kHz) was oversold
+    // as default; it stays as the fast/lower-quality option. An
+    // explicit saved pick is never overridden (banner below instead).
     return chosen
-      ?? (task === "separation" ? this.catalog.find((m) => m.id === "voc-ft-4x") : undefined)
+      ?? (task === "separation" ? this.catalog.find((m) => m.id === "kim-vocal-2") : undefined)
       ?? this.catalog.find((m) => m.task === task && isRunnable(m.engine));
   }
 
@@ -1028,6 +1030,12 @@ export class App {
   }
 
   private render(): void {
+    // Scroll preservation (Jon 2026-12-25: page jumps bottom->top):
+    // replaceChildren momentarily collapses document height, so the
+    // browser clamps scrollY to 0. Capture + restore on same-view
+    // renders; a real view change still starts at the top.
+    const viewChanged = this.view !== this.lastRenderedView;
+    const scrollY = viewChanged ? 0 : window.scrollY;
     document.documentElement.style.setProperty("--accent", this.settings.accent);
     document.documentElement.classList.toggle("no-anim", !this.settings.animations);
     disposeWaveformsIn(this.root); // ResizeObservers of outgoing waveforms
@@ -1097,6 +1105,13 @@ export class App {
       if (node.dataset.player) this.playerRefs.set(node.dataset.player, node);
     });
     this.syncWaveforms();
+    if (scrollY > 0) {
+      window.scrollTo(0, scrollY);
+      // Waveform canvases/peaks can change height a frame later.
+      requestAnimationFrame(() => {
+        if (Math.abs(window.scrollY - scrollY) > 2) window.scrollTo(0, scrollY);
+      });
+    }
   }
 
   // ---------- Studio ----------
@@ -1187,7 +1202,7 @@ export class App {
     // 2) Model selector — switching it must never clear the song/stems.
     section.append(el("h3", "", "2 · Separation model"));
     const separationModels = this.catalog.filter((m) => m.task === "separation");
-    const groupOrder = ["Fast vocals", "Vocals / instrumental",
+    const groupOrder = ["Vocals / instrumental", "Fast vocals (lower quality)",
       "Karaoke — lead / backing vocals", "Instrumental — karaoke backing",
       "4-stem — drums / bass / other / vocals"];
     const runnable = separationModels.filter((m) => isRunnable(m.engine))
@@ -1260,6 +1275,20 @@ export class App {
         `Your song stays selected above — pick a model under "${this.words.worksGroup}" to separate now.`));
     }
 
+    if (chosen?.id === "voc-ft-4x") {
+      const rec = el("div", "update-offer");
+      rec.append(el("span", "",
+        "Voc_FT 4x is the fast, lower-quality model (pruned, treble cut). " +
+        "For cleaner vocals — especially before pitch shifting — Kim Vocal 2 (66.8 MB) is recommended."));
+      const useKim = el("button", "primary", "Use Kim Vocal 2");
+      useKim.onclick = () => {
+        setActiveModel("separation", "kim-vocal-2");
+        this.status = "Model: Clean vocals (Kim Vocal 2). First separation downloads 66.8 MB.";
+        this.render();
+      };
+      rec.append(useKim);
+      section.append(rec);
+    }
     const separate = el("button", "primary", this.separating ? "Separating…" : "Separate into stems");
     separate.disabled = this.separating || this.downloadingModel || this.downloadingAudio ||
       !this.source || !chosen || !isSelectableSeparation(chosen);

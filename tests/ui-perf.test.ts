@@ -64,8 +64,9 @@ describe("styles: no idle animation cost", () => {
     expect(css).toContain(".view-enter .card");
     expect(css).toMatch(/prefers-reduced-motion/);
   });
-  it("offscreen cards skip layout/paint", () => {
-    expect(css).toContain("content-visibility: auto");
+  it("no content-visibility (scroll-jump root cause v0.7.38)", () => {
+    expect(css).not.toContain("content-visibility: auto");
+    expect(css).toContain("overflow-anchor: none");
   });
   it("release build ships no sourcemaps by default", () => {
     const vite = readFileSync("vite.config.ts", "utf8");

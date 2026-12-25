@@ -75,7 +75,7 @@ describe("roadmap #8 MDX variants catalog + params", () => {
 
   it("picker groups: fast / 4-stem fallbacks by shape", () => {
     expect(modelPurposeGroup({ id: "voc-ft-4x", stems: ["vocals", "accompaniment"] }))
-      .toBe("Fast vocals");
+      .toBe("Fast vocals (lower quality)");
     expect(modelPurposeGroup({ id: "scnet-int8", stems: ["drums", "bass", "other", "vocals"] }))
       .toContain("4-stem");
   });

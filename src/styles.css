@@ -212,10 +212,9 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
-/* Offscreen cards/rows skip layout+paint until scrolled near. */
-.model-card, .stem-row, .settings-group {
-  content-visibility: auto; contain-intrinsic-size: auto 120px;
-}
+/* content-visibility:auto removed v0.7.38: wrong intrinsic-size
+   estimates made scroll height jump bottom->top on Jon's phone. */
+html { overflow-anchor: none; }
 @keyframes card-in { from { opacity: 0; transform: translateY(8px) rotateX(2deg); } to { opacity: 1; transform: none; } }
 .stem-row.detached { opacity: 0.45; }
 .suggestions { display: grid; gap: 4px; margin: 6px 0; }
