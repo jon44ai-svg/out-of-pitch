@@ -234,14 +234,17 @@ public class NativeOrtPlugin extends Plugin {
                         "discard it and separate again.");
                 return;
             }
-            int threads = Math.max(1, Math.min(6, request.optInt("threads", 4)));
+            validateStagedInput(jobId);
+            int threads = Math.max(1, Math.min(4, request.optInt("threads", 4)));
             updateJobRecord(jobId, new JSONObject()
                     .put("state", "separating")
-                    .put("segmentIndex", 0));
+                    .put("segmentIndex", 0)
+                    .put("error", JSONObject.NULL));
             runJob(call, jobId, threads, "Separating (native)",
                     bodyFor(jobId, request));
-        } catch (Exception e) {
-            call.reject("resume failed: " + e.getMessage());
+        } catch (Throwable e) {
+            markFailed(jobId, e);
+            call.reject("resume failed: " + messageOf(e) + " — discard it and separate again if this repeats.");
         }
     }
 
@@ -253,15 +256,16 @@ public class NativeOrtPlugin extends Plugin {
             JSONObject request = requestJson != null
                     ? new JSONObject(requestJson)
                     : requestFromCall(call, engine);
-            int threads = Math.max(1, Math.min(6, request.optInt("threads", 4)));
+            int threads = Math.max(1, Math.min(4, request.optInt("threads", 4)));
             updateJobRecord(jobId, new JSONObject()
                     .put("state", "separating")
                     .put("engine", engine)
                     .put("request", request));
             runJob(call, jobId, threads, "Separating (native)",
                     bodyFor(jobId, request));
-        } catch (Exception e) {
-            call.reject("separate failed: " + e.getMessage());
+        } catch (Throwable e) {
+            markFailed(jobId, e);
+            call.reject("separate failed: " + messageOf(e));
         }
     }
 
@@ -293,13 +297,11 @@ public class NativeOrtPlugin extends Plugin {
 
     private JobBody bodyFor(String jobId, JSONObject request) {
         String engine = request.optString("engine", "spleeter");
-        int threads = Math.max(1, Math.min(6, request.optInt("threads", 4)));
+        int threads = Math.max(1, Math.min(4, request.optInt("threads", 4)));
         return cancelled -> {
             File dir = jobDir(jobId);
             File input = new File(dir, "input.wav");
-            if (!input.exists() || input.length() == 0) {
-                throw new Exception("staged song is missing — separate again");
-            }
+            validateStagedInput(jobId);
             if ("mdx".equals(engine)) {
                 JSONObject model = request.getJSONObject("model");
                 JSONObject paramsObj = request.getJSONObject("params");
@@ -408,9 +410,12 @@ public class NativeOrtPlugin extends Plugin {
                     // Resume aid only.
                 }
                 call.resolve(ret);
-            } catch (Exception e) {
-                String message = e.getMessage() != null
-                        ? e.getMessage() : "native separation failed";
+            } catch (Throwable e) {
+                // OOM/native Errors must never kill the process silently:
+                // persist the reason so the orphan card can show it.
+                String message = e instanceof OutOfMemoryError
+                    ? "Out of memory during native separation — close other apps, plug in, and retry (threads now capped at 4)."
+                    : messageOf(e);
                 try {
                     updateJobRecord(jobId, new JSONObject()
                             .put("state", "failed")
@@ -421,20 +426,54 @@ public class NativeOrtPlugin extends Plugin {
                 call.reject(message);
             } finally {
                 jobs.remove(jobId);
-                SeparationService.stop(getContext());
-                if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+                try { SeparationService.stop(getContext()); } catch (Throwable ignored) { }
+                try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); }
+                catch (Throwable ignored) { }
             }
         }, "native-separation").start();
+    }
+
+    private static String messageOf(Throwable e) {
+        return e.getMessage() != null ? e.getMessage()
+                : e.getClass().getSimpleName();
+    }
+
+    private void markFailed(String jobId, Throwable e) {
+        try {
+            updateJobRecord(jobId, new JSONObject()
+                    .put("state", "failed").put("error", messageOf(e)));
+        } catch (Throwable ignored) { }
+    }
+
+    /** Reject corrupt/truncated staged songs before any native work. */
+    private void validateStagedInput(String jobId) throws Exception {
+        File input = new File(jobDir(jobId), "input.wav");
+        if (!input.exists() || input.length() < 44) {
+            throw new Exception("the interrupted song file is missing or truncated ("
+                    + (input.exists() ? input.length() : 0) + " bytes)");
+        }
+        try (FileInputStream fis = new FileInputStream(input)) {
+            byte[] head = new byte[12];
+            if (fis.read(head) != 12
+                    || !"RIFF".equals(new String(head, 0, 4, "US-ASCII"))
+                    || !"WAVE".equals(new String(head, 8, 4, "US-ASCII"))) {
+                throw new Exception("the interrupted song file is corrupt (not a WAV)");
+            }
+        }
     }
 
     private void requestNotificationPermission() {
         if (Build.VERSION.SDK_INT < 33) return;
         Activity activity = getActivity();
         if (activity == null) return;
-        if (activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED) {
-            activity.requestPermissions(
-                    new String[]{Manifest.permission.POST_NOTIFICATIONS}, 4711);
+        try {
+            if (activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                activity.requestPermissions(
+                        new String[]{Manifest.permission.POST_NOTIFICATIONS}, 4711);
+            }
+        } catch (Throwable ignored) {
+            // Permission dialog failure must not block/crash the job.
         }
     }
 

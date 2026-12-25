@@ -267,6 +267,9 @@ export class App {
   /** Newer release offered for self-update (APK banner), null = none. */
   private updateOffer: LatestRelease | null = null;
   private updateChecking = false;
+  private updateLatest: string | null = null;
+  private updateLastChecked: string | null = null;
+  private playerCollapsed = false;
   // Latest known progress, rendered by the 1 s heartbeat between the
   // engine's (possibly minutes-apart) segment callbacks.
   private progress = { label: "", fraction: null as number | null, segmentIndex: 0, segmentCount: 0 };
@@ -699,7 +702,7 @@ export class App {
     void this.detectCompanion();
     // APK self-update offer: once per launch, non-blocking, silent on
     // network failure. The PWA updates via the service-worker banner.
-    if (this.nativeApp) void this.checkForUpdate(false);
+    if (this.nativeApp && this.settings.autoUpdateCheck) void this.checkForUpdate(false);
     if (this.nativeApp) void this.checkOrphanNativeJobs();
   }
 
@@ -714,7 +717,10 @@ export class App {
     if (manual) this.render();
     try {
       const release = await fetchLatestRelease();
-      const decision = decideUpdate(APP_VERSION, release, loadDismissedUpdateVersion());
+      this.updateLatest = release?.version ?? null;
+      this.updateLastChecked = new Date().toLocaleTimeString();
+      const decision = decideUpdate(APP_VERSION, release,
+        manual ? null : loadDismissedUpdateVersion());
       this.addLog("app",
         `update check current=v${APP_VERSION} latest=${release ? `v${release.version}` : "none"} ` +
         `offer=${decision.offer} (${decision.reason})`);
@@ -2673,7 +2679,7 @@ export class App {
 
   // ---------- Player bar (seek / preview / phone music player) ----------
   private playerBar(): HTMLElement {
-    const bar = el("section", "player-bar");
+    const bar = el("section", this.playerCollapsed ? "player-bar collapsed" : "player-bar");
     bar.setAttribute("aria-label", "Music player");
     const title = el("div", "player-title",
       `${this.player.title} — ${this.player.mode === "stems"
@@ -2799,9 +2805,15 @@ export class App {
     regionLabel.dataset.player = "region-label";
     loopRow.append(setA, setB, regionToggle, clearRegion, regionLabel);
 
+    const collapse = el("button", "player-collapse",
+      this.playerCollapsed ? "Expand player" : "Collapse player");
+    collapse.onclick = () => { this.playerCollapsed = !this.playerCollapsed; this.render(); };
     bar.append(title, controls, seekRow);
-    if (wave) bar.append(wave);
-    bar.append(loopRow);
+    if (!this.playerCollapsed) {
+      if (wave) bar.append(wave);
+      bar.append(loopRow);
+    }
+    bar.append(collapse);
     return bar;
   }
 
@@ -4335,10 +4347,22 @@ export class App {
         companion.onchange = () => { this.settings.companionUrl = companion.value.trim(); saveSettings(this.settings); };
         const cl = el("label", "field", "Companion URL (YouTube source)"); cl.append(companion); box.append(cl);
         box.append(el("p", "meta",
-          `App version v${APP_VERSION}. ` + (this.nativeApp
-            ? "Updates are offered on start when a newer release exists; Update downloads the APK and Android installs it in place."
-            : "The web version updates itself — a reload banner appears when a new version is ready. " +
-              "Check here to see the latest release (and its APK).")));
+          `Current version v${APP_VERSION}` +
+          (this.updateLatest ? ` · latest release v${this.updateLatest}` : " · latest not checked yet") +
+          (this.updateLastChecked ? ` · last checked ${this.updateLastChecked}` : "") + ". " +
+          (this.nativeApp
+            ? "Auto-check on launch " + (this.settings.autoUpdateCheck ? "is on" : "is off") +
+              "; when a newer release exists a banner offers Update, which downloads the APK and Android installs it in place (same signing, no uninstall)."
+            : "The web version updates itself — a reload banner appears when a new version is ready.")));
+        if (this.nativeApp) {
+          const autoBtn = el("button", "",
+            `Auto-check for updates on launch: ${this.settings.autoUpdateCheck ? "on" : "off"}`);
+          autoBtn.onclick = () => {
+            this.settings.autoUpdateCheck = !this.settings.autoUpdateCheck;
+            saveSettings(this.settings); this.render();
+          };
+          const autoRow = el("div", "row"); autoRow.append(autoBtn); box.append(autoRow);
+        }
         const checkUpdate = el("button", "",
           this.updateChecking ? "Checking…" : "Check for updates");
         checkUpdate.disabled = this.updateChecking;
@@ -4367,19 +4391,38 @@ export class App {
         row.append(out, imp); box.append(row);
       }},
       { title: "Appearance & visual DJ", keywords: "theme accent color animations visualizer 3d dj monitor", build: (box) => {
-        const accent = el("input"); accent.type = "color"; accent.value = this.settings.accent;
-        // Accent drag: CSS var only (was a full render per input tick);
-        // persist + waveform redraw debounced.
+        // Custom in-app accent picker (native color dialog replaced,
+        // v0.7.36): preset swatches + hue slider, no OS chrome.
+        const accentLabel = el("div", "field", "Accent color");
+        const swatches = el("div", "row accent-swatches");
+        for (const color of ["#b18cff", "#7ee2a8", "#ffd166", "#ff8fab", "#6ecbff", "#ff9f6e", "#f2f2f2"]) {
+          const sw = el("button", "accent-swatch");
+          sw.style.background = color;
+          sw.setAttribute("aria-label", `Accent ${color}`);
+          if (this.settings.accent === color) sw.classList.add("selected");
+          sw.onclick = () => {
+            this.settings.accent = color;
+            document.documentElement.style.setProperty("--accent", color);
+            saveSettings(this.settings);
+            this.waveformNodes.forEach(redrawWaveform);
+            this.render();
+          };
+          swatches.append(sw);
+        }
+        const hue = el("input", "accent-hue"); hue.type = "range";
+        hue.min = "0"; hue.max = "360"; hue.step = "1";
+        hue.setAttribute("aria-label", "Accent hue");
         const accentSettled = debounce(() => {
           saveSettings(this.settings);
           this.waveformNodes.forEach(redrawWaveform);
         }, 200);
-        accent.oninput = () => {
-          this.settings.accent = accent.value;
-          document.documentElement.style.setProperty("--accent", accent.value);
+        hue.oninput = () => {
+          const color = `hsl(${hue.value} 90% 75%)`;
+          this.settings.accent = color;
+          document.documentElement.style.setProperty("--accent", color);
           accentSettled();
         };
-        const al = el("label", "field", "Accent color"); al.append(accent); box.append(al);
+        accentLabel.append(swatches, hue); box.append(accentLabel);
         for (const [key, label] of [["animations", "Animations"], ["visualizer", "Visual DJ visualizer"], ["showResourceMonitor", "Resource monitor"]] as const) {
           const btn = el("button", "", `${label}: ${this.settings[key] ? "on" : "off"}`);
           btn.onclick = () => { this.settings[key] = !this.settings[key]; saveSettings(this.settings); this.render(); };

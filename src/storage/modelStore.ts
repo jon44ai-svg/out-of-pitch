@@ -38,6 +38,8 @@ export interface Settings {
   animations: boolean;
   visualizer: boolean;
   showResourceMonitor: boolean;
+  /** APK: check GitHub Releases on launch and offer updates. */
+  autoUpdateCheck: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -50,6 +52,7 @@ export const DEFAULT_SETTINGS: Settings = {
   animations: true,
   visualizer: true,
   showResourceMonitor: true,
+  autoUpdateCheck: true,
 };
 
 const SETTINGS_KEY = "out-of-pitch:settings";

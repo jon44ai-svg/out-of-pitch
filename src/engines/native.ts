@@ -286,7 +286,8 @@ export class NativeEngine implements SeparationEngine {
         });
       }
       options?.onPhase?.("separating");
-      const threads = Math.max(1, Math.min(6, perf.threads || 4));
+      // Cap 4: 6 XNNPACK+DSP threads OOM-crashed resume (v0.7.36).
+      const threads = Math.max(1, Math.min(4, perf.threads || 4));
       // requestJson persists the exact call in job.json so a later
       // launch can replay it (resumeJob) after an app kill.
       let result: NativeJobResult;

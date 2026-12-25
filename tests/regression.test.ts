@@ -76,3 +76,29 @@ describe("downloadBlob (log export bug)", () => {
     expect(src).toContain("a.remove()");
   });
 });
+
+describe("v0.7.36 video bugs", () => {
+  it("no native color input anywhere", () => {
+    expect(read("src/ui/app.ts")).not.toContain('type = "color"');
+    expect(read("src/styles.css")).not.toContain('input[type="color"]');
+    expect(read("src/ui/app.ts")).toContain("accent-swatch");
+  });
+  it("native job thread catches Throwable and validates staged wav", () => {
+    const java = read("android/app/src/main/java/com/jon/outofpitch/NativeOrtPlugin.java");
+    expect(java).toContain("catch (Throwable e)");
+    expect(java).toContain("validateStagedInput");
+    expect(java).toContain("OutOfMemoryError");
+    expect(read("android/app/src/main/java/com/jon/outofpitch/SeparationService.java"))
+      .toContain("catch (Throwable ignored)");
+  });
+  it("player collapsible, tabs fit, waveform normalized", () => {
+    expect(read("src/ui/app.ts")).toContain("Collapse player");
+    expect(read("src/styles.css")).toContain(".tab { font-size: 0.78rem");
+    expect(read("src/ui/waveform.ts")).toContain("peakAbs");
+  });
+  it("update state explicit in Settings", () => {
+    const app = read("src/ui/app.ts");
+    expect(app).toContain("last checked");
+    expect(app).toContain("Auto-check for updates on launch");
+  });
+});

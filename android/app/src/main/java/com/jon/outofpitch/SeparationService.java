@@ -45,7 +45,7 @@ public class SeparationService extends Service {
                 .setAction(ACTION_START);
         try {
             context.startForegroundService(intent);
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             // Background-start restriction etc.: job continues under the
             // wake lock; JS fallback covers a process kill.
         }
@@ -81,13 +81,20 @@ public class SeparationService extends Service {
             return START_NOT_STICKY;
         }
         instance = this;
-        createChannel();
-        Notification notification = buildNotification(-1, title);
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(NOTIFICATION_ID, notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-        } else {
-            startForeground(NOTIFICATION_ID, notification);
+        try {
+            createChannel();
+            Notification notification = buildNotification(-1, title);
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIFICATION_ID, notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                startForeground(NOTIFICATION_ID, notification);
+            }
+        } catch (Throwable ignored) {
+            // FGS refusal (Android 15 dataSync limits, missing grant)
+            // must never crash the app; job continues under wake lock.
+            instance = null;
+            stopSelf();
         }
         return START_NOT_STICKY;
     }

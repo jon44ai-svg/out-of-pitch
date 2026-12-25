@@ -101,6 +101,10 @@ function drawPeaks(canvas: HTMLCanvasElement, peaks: Float32Array | null, dimmed
     return;
   }
   const buckets = peaks.length / 2;
+  // Normalize: loud songs drew a solid filled block (every bar full height).
+  let peakAbs = 0;
+  for (let i = 0; i < peaks.length; i++) peakAbs = Math.max(peakAbs, Math.abs(peaks[i]));
+  const scale = peakAbs > 0.05 ? 0.92 / peakAbs : 1;
   // Aggregate buckets to pixel columns: 2000 buckets on a ~380 px phone
   // drew 5 overlapping rects per column; now <=1 rect per column with
   // the true min/max of its bucket range.
@@ -116,9 +120,9 @@ function drawPeaks(canvas: HTMLCanvasElement, peaks: Float32Array | null, dimmed
       if (peaks[bucket * 2 + 1] > max) max = peaks[bucket * 2 + 1];
     }
     const x = (bar / bars) * width;
-    const top = mid - Math.max(0, max) * (mid - 1);
-    const bottom = mid - Math.min(0, min) * (mid - 1);
-    ctx.fillRect(x, top, barWidth, Math.max(1, bottom - top));
+    const top = mid - Math.max(0, max * scale) * (mid - 1);
+    const bottom = mid - Math.min(0, min * scale) * (mid - 1);
+    ctx.fillRect(x, top, Math.max(1, barWidth - 1), Math.max(1, bottom - top));
   }
 }
 

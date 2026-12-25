@@ -135,7 +135,7 @@ describe("native-UI audit leftovers", () => {
     expect(css).toContain("::placeholder");
     expect(css).toContain("overscroll-behavior-y: none");
     expect(css).toContain("-webkit-touch-callout: none");
-    expect(css).toContain("::-webkit-color-swatch");
+    expect(css).not.toContain("::-webkit-color-swatch");
     expect(css).toContain("::-webkit-inner-spin-button");
     expect(css).toContain("resize: vertical");
     expect(css).not.toMatch(/(^|[,\s])select\s*[,{]/m);

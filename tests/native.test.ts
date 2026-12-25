@@ -175,7 +175,7 @@ describe("native engine + fallback", () => {
       { modelId: "kim-vocal-2", file: "m.onnx", sha256: "bb" });
   });
 
-  it("native MDX engine routes to separateMdx with params, caps threads at 6", async () => {
+  it("native MDX engine routes to separateMdx with params, caps threads at 4", async () => {
     const stemWav = new Uint8Array(
       await encodeWav(new Float32Array(4410 * 2).fill(0.1), 44100).arrayBuffer());
     let seen: { threads: number; dimT: number } | null = null;
@@ -202,7 +202,7 @@ describe("native engine + fallback", () => {
       () => undefined, undefined,
       { perf: { overlapFraction: 1, stepFraction: 0.25, dutyCycleMs: 0, threads: 8 } });
     expect(stems[0].name).toBe("vocals");
-    expect(seen).toEqual({ threads: 6, dimT: 512 });
+    expect(seen).toEqual({ threads: 4, dimT: 512 });
   });
 
   it("scnet descriptor carries catalog file/sha and rejects wrong stem order", () => {

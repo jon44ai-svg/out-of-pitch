@@ -287,14 +287,6 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 input[type="number"]::-webkit-outer-spin-button,
 input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 textarea { resize: vertical; }
-input[type="color"] {
-  -webkit-appearance: none; appearance: none;
-  width: 56px; height: 44px; padding: 4px; cursor: pointer;
-  background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px;
-}
-input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
-input[type="color"]::-webkit-color-swatch { border: 1px solid var(--border); border-radius: 7px; }
-input[type="color"]::-moz-color-swatch { border: 1px solid var(--border); border-radius: 7px; }
 .picker-list, .formats-wrap { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
 .picker-list::-webkit-scrollbar, .formats-wrap::-webkit-scrollbar { width: 8px; height: 8px; }
 .picker-list::-webkit-scrollbar-thumb, .formats-wrap::-webkit-scrollbar-thumb {
@@ -378,3 +370,16 @@ input[type="color"]::-moz-color-swatch { border: 1px solid var(--border); border
   border-radius: 16px; padding: 18px; max-width: 420px; width: 100%;
   max-height: 85vh; overflow-y: auto;
 }
+
+/* v0.7.36 video-bug fixes */
+.tabs { gap: 4px; }
+.tab { font-size: 0.78rem; padding: 8px 0; letter-spacing: -0.02em; }
+.player-bar { padding: 8px 12px; margin: 6px 0 10px; }
+.player-bar.collapsed .player-controls { margin: 4px 0 0; }
+.player-collapse { min-height: 36px; padding: 4px 10px; font-size: 0.85rem; margin-top: 4px; }
+main { padding-bottom: 24px; }
+.model-card, .card, .stem-row { overflow-wrap: anywhere; min-width: 0; }
+.accent-swatches { gap: 8px; margin: 8px 0; }
+.accent-swatch { width: 44px; height: 44px; border-radius: 50%; padding: 0; }
+.accent-swatch.selected { outline: 3px solid var(--text); outline-offset: 2px; }
+.accent-hue { width: 100%; }
