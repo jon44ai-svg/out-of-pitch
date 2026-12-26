@@ -58,8 +58,9 @@ final class NativeSpleeter {
         int frames = pcm.length / 2;
         if (frames == 0) throw new IOException("No audio to separate.");
         int stemCount = modelFiles.size();
-        float[][] outputs = new float[stemCount][pcm.length];
-        float[] weight = new float[frames];
+        // v0.7.39: Int16 accumulators (was 82 MB/stem float).
+        short[][] outputs = new short[stemCount][pcm.length];
+        short[] weight = new short[frames];
         int overlap = (int) Math.floor(OVERLAP * overlapFraction);
         int step = Math.max(44100, SEGMENT - overlap);
         int segmentCount = frames <= SEGMENT ? 1
@@ -85,10 +86,10 @@ final class NativeSpleeter {
                     if (end < frames && i >= end - start - overlap) {
                         w = Math.min(w, (double) (end - start - i) / overlap);
                     }
-                    weight[start + i] += (float) w;
+                    accumulateWeight(weight, start + i, w);
                     for (int s = 0; s < stemCount; s++) {
-                        outputs[s][(start + i) * 2] += stems[s][i * 2] * (float) w;
-                        outputs[s][(start + i) * 2 + 1] += stems[s][i * 2 + 1] * (float) w;
+                        accumulate16(outputs[s], (start + i) * 2, stems[s][i * 2] * (float) w);
+                        accumulate16(outputs[s], (start + i) * 2 + 1, stems[s][i * 2 + 1] * (float) w);
                     }
                 }
                 segmentMs.add((System.nanoTime() - t0) / 1_000_000);
@@ -102,19 +103,10 @@ final class NativeSpleeter {
                 try { s.close(); } catch (Exception ignored) { }
             }
         }
-        for (int i = 0; i < frames; i++) {
-            float w = weight[i];
-            if (w > 1e-6f) {
-                for (int s = 0; s < stemCount; s++) {
-                    outputs[s][i * 2] /= w;
-                    outputs[s][i * 2 + 1] /= w;
-                }
-            }
-        }
         if (!outDir.exists() && !outDir.mkdirs()) throw new IOException("Cannot create " + outDir);
         for (int s = 0; s < stemCount; s++) {
             File out = new File(outDir, stemNames.get(s) + ".wav");
-            writeWav16(out, outputs[s], 44100);
+            writeAccumulatorWav16(out, outputs[s], weight, 44100);
             result.stemFiles.add(out);
             result.stemNames.add(stemNames.get(s));
         }
@@ -129,6 +121,7 @@ final class NativeSpleeter {
         try {
             OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
             opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+            NativeSpleeter.leanMemory(opts);
             // XNNPACK owns the thread pool; ORT intra-op stays 1 (prep).
             opts.setIntraOpNumThreads(1);
             opts.addXnnpack(Collections.singletonMap(
@@ -139,6 +132,7 @@ final class NativeSpleeter {
         } catch (Exception xnnpackFailed) {
             OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
             opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+            NativeSpleeter.leanMemory(opts);
             opts.setIntraOpNumThreads(threads);
             OrtSession session = env.createSession(model.getAbsolutePath(), opts);
             result.provider = "cpu (xnnpack failed: " + xnnpackFailed.getMessage() + ")";
@@ -293,6 +287,112 @@ final class NativeSpleeter {
                 im[i] /= n;
             }
         }
+    }
+
+    /** v0.7.39 OOM: ORT arena + memory-pattern planning retain the
+     *  largest activation buffers for the whole session; on a phone
+     *  that is hundreds of MB beside our accumulators. Disable both;
+     *  slight realloc cost, far lower peak. Best-effort per option. */
+    static void leanMemory(OrtSession.SessionOptions opts) {
+        try { opts.setMemoryPatternOptimization(false); } catch (Throwable ignored) { }
+        try { opts.setCPUArenaAllocator(false); } catch (Throwable ignored) { }
+    }
+
+    /** Int16 weighted accumulator add (v0.7.39): full-song float
+     *  outputs were 82 MB/stem (4 stems = 328 MB) and OOM-killed
+     *  native jobs. Crossfade-weighted segment values sum to ~<=1,
+     *  so a saturating short accumulator loses <1 LSB per segment. */
+    static void accumulate16(short[] acc, int idx, float value) {
+        int next = acc[idx] + Math.round(value * 32767f);
+        acc[idx] = (short) Math.max(-32768, Math.min(32767, next));
+    }
+
+    /** Weight accumulator scaled x4096 in a short (was float[frames]). */
+    static void accumulateWeight(short[] weight, int idx, double w) {
+        int next = weight[idx] + (int) Math.round(w * 4096);
+        weight[idx] = (short) Math.min(32767, next);
+    }
+
+    static float weightAt(short[] weight, int frame) {
+        return weight[frame] / 4096f;
+    }
+
+    /** Write an Int16 accumulator WAV, dividing by crossfade weight. */
+    static void writeAccumulatorWav16(File file, short[] acc, short[] weight,
+                                      int sampleRate) throws IOException {
+        int frames = acc.length / 2;
+        float[] chunk = new float[1 << 18];
+        try (FileOutputStream fos = new FileOutputStream(file)) {
+            fos.write(wavHeader(acc.length * 2, sampleRate));
+            int filled = 0;
+            for (int i = 0; i < frames; i++) {
+                float w = weightAt(weight, i);
+                for (int ch = 0; ch < 2; ch++) {
+                    float v = w > 1e-6f ? (acc[i * 2 + ch] / 32767f) / w : 0f;
+                    chunk[filled++] = v;
+                    if (filled == chunk.length) {
+                        writeFloatChunk(fos, chunk, filled);
+                        filled = 0;
+                    }
+                }
+            }
+            if (filled > 0) writeFloatChunk(fos, chunk, filled);
+        }
+    }
+
+    static byte[] wavHeader(int dataBytes, int sampleRate) throws IOException {
+        ByteBuffer header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
+        header.put("RIFF".getBytes("US-ASCII"));
+        header.putInt(36 + dataBytes);
+        header.put("WAVEfmt ".getBytes("US-ASCII"));
+        header.putInt(16);
+        header.putShort((short) 1);
+        header.putShort((short) 2);
+        header.putInt(sampleRate);
+        header.putInt(sampleRate * 4);
+        header.putShort((short) 4);
+        header.putShort((short) 16);
+        header.put("data".getBytes("US-ASCII"));
+        header.putInt(dataBytes);
+        return header.array();
+    }
+
+    static void writeFloatChunk(FileOutputStream fos, float[] pcm, int count)
+            throws IOException {
+        byte[] bytes = new byte[count * 2];
+        for (int i = 0; i < count; i++) {
+            int s = Math.round(Math.max(-1f, Math.min(1f, pcm[i])) * 32767f);
+            bytes[i * 2] = (byte) (s & 0xff);
+            bytes[i * 2 + 1] = (byte) ((s >> 8) & 0xff);
+        }
+        fos.write(bytes);
+    }
+
+    /** Reads the staged WAV as raw shorts (half the heap of float). */
+    static short[] readWav16Shorts(File file) throws IOException {
+        byte[] bytes = Files.readAllBytes(file.toPath());
+        ByteBuffer buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        if (bytes.length < 44 || buf.getInt(0) != 0x46464952) {
+            throw new IOException("Staged song is not a WAV file.");
+        }
+        int pos = 12;
+        int dataOffset = -1;
+        int dataBytes = 0;
+        while (pos + 8 <= bytes.length) {
+            int id = buf.getInt(pos);
+            int size = buf.getInt(pos + 4);
+            if (id == 0x61746164) {
+                dataOffset = pos + 8;
+                dataBytes = Math.min(size, bytes.length - dataOffset);
+                break;
+            }
+            pos += 8 + size + (size & 1);
+        }
+        if (dataOffset < 0) throw new IOException("Staged WAV has no data chunk.");
+        int samples = dataBytes / 2;
+        short[] pcm = new short[samples];
+        for (int i = 0; i < samples; i++) pcm[i] = buf.getShort(dataOffset + i * 2);
+        return pcm;
     }
 
     /** Reads the 16-bit stereo WAV our JS encodeWav writes (chunk-walking). */

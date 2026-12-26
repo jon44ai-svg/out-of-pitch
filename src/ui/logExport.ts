@@ -9,6 +9,26 @@ import { downloadBlob } from "../audio/audio";
  */
 export const LOG_FILE_NAME = "out-of-pitch-logs.txt";
 
+/** Native APK log share/save (v0.7.39): navigator.share and blob
+ *  downloads are unreliable in the Android WebView, so the APK goes
+ *  through the NativeOrt plugin (real share chooser / MediaStore
+ *  Downloads, no new permission). */
+export interface NativeLogPlugin {
+  shareLogs(opts: { text: string }): Promise<unknown>;
+  saveLogs(opts: { text: string }): Promise<{ path: string }>;
+}
+
+export function nativeLogPlugin(target: unknown = globalThis): NativeLogPlugin | null {
+  try {
+    const cap = (target as { Capacitor?: { Plugins?: Record<string, unknown> } } | null)?.Capacitor;
+    const plugin = cap?.Plugins?.NativeOrt as NativeLogPlugin | undefined;
+    return plugin && typeof plugin.shareLogs === "function" &&
+      typeof plugin.saveLogs === "function" ? plugin : null;
+  } catch {
+    return null;
+  }
+}
+
 interface ShareNavigator {
   share?: (data: { title?: string; text?: string; files?: File[] }) => Promise<void>;
   canShare?: (data: { files?: File[] }) => boolean;
@@ -18,7 +38,16 @@ interface ShareNavigator {
 export async function shareLogs(
   text: string,
   nav: ShareNavigator = navigator as ShareNavigator,
+  native: NativeLogPlugin | null = nativeLogPlugin(),
 ): Promise<string> {
+  if (native) {
+    try {
+      await native.shareLogs({ text });
+      return "Log share sheet opened.";
+    } catch (err) {
+      return `Share failed (${err instanceof Error ? err.message : String(err)}) — copy the logs below instead.`;
+    }
+  }
   if (!nav.share) return `Share is not available in ${platformWords(isNativeApp()).here} — copy the logs below instead.`;
   const file = new File([text], LOG_FILE_NAME, { type: "text/plain" });
   try {
@@ -62,7 +91,18 @@ export async function copyLogs(
   }
 }
 
-export function downloadLogs(text: string): string {
+export async function downloadLogs(
+  text: string,
+  native: NativeLogPlugin | null = nativeLogPlugin(),
+): Promise<string> {
+  if (native) {
+    try {
+      const { path } = await native.saveLogs({ text });
+      return `Logs saved to ${path}.`;
+    } catch (err) {
+      return `Export failed (${err instanceof Error ? err.message : String(err)}) — use Share or Copy instead.`;
+    }
+  }
   downloadBlob(new Blob([text], { type: "text/plain" }), LOG_FILE_NAME);
   return `Log download started — if nothing appears in Downloads, use Share or Copy instead.`;
 }

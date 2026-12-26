@@ -71,8 +71,10 @@ final class NativeScnet {
             if (start + SEGMENT >= frames + pad) break;
         }
 
-        float[][] outputs = new float[STEMS.length][pcm.length];
-        float[] weight = new float[frames];
+        pcm = null; // normalized copy is the only full-song float left
+        // v0.7.39: Int16 accumulators, std applied at accumulate time.
+        short[][] outputs = new short[STEMS.length][frames * 2];
+        short[] weight = new short[frames];
         int fade = SEGMENT / 10;
 
         OrtEnvironment env = OrtEnvironment.getEnvironment();
@@ -105,10 +107,12 @@ final class NativeScnet {
                     if (!last && i >= SEGMENT - fade) {
                         w = Math.min(w, (double) (SEGMENT - 1 - i) / (fade - 1));
                     }
-                    weight[pos] += (float) w;
+                    NativeSpleeter.accumulateWeight(weight, pos, w);
                     for (int s = 0; s < STEMS.length; s++) {
-                        outputs[s][pos * 2] += stems[s][i * 2] * (float) w;
-                        outputs[s][pos * 2 + 1] += stems[s][i * 2 + 1] * (float) w;
+                        NativeSpleeter.accumulate16(outputs[s], pos * 2,
+                                stems[s][i * 2] * (float) std * (float) w);
+                        NativeSpleeter.accumulate16(outputs[s], pos * 2 + 1,
+                                stems[s][i * 2 + 1] * (float) std * (float) w);
                     }
                 }
                 segmentMs.add((System.nanoTime() - t0) / 1_000_000);
@@ -122,19 +126,10 @@ final class NativeScnet {
                 try { session.close(); } catch (Exception ignored) { }
             }
         }
-        for (int s = 0; s < STEMS.length; s++) {
-            for (int i = 0; i < frames; i++) {
-                float w = weight[i];
-                if (w > 1e-6f) {
-                    outputs[s][i * 2] = clamp((outputs[s][i * 2] / w) * (float) std);
-                    outputs[s][i * 2 + 1] = clamp((outputs[s][i * 2 + 1] / w) * (float) std);
-                }
-            }
-        }
         if (!outDir.exists() && !outDir.mkdirs()) throw new IOException("Cannot create " + outDir);
         for (int s = 0; s < STEMS.length; s++) {
             File out = new File(outDir, STEMS[s] + ".wav");
-            NativeSpleeter.writeWav16(out, outputs[s], 44100);
+            NativeSpleeter.writeAccumulatorWav16(out, outputs[s], weight, 44100);
             result.stemFiles.add(out);
             result.stemNames.add(STEMS[s]);
         }
@@ -168,6 +163,7 @@ final class NativeScnet {
         try {
             OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
             opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+            NativeSpleeter.leanMemory(opts);
             opts.setIntraOpNumThreads(1);
             opts.addXnnpack(Collections.singletonMap(
                     "intra_op_num_threads", String.valueOf(threads)));
@@ -177,6 +173,7 @@ final class NativeScnet {
         } catch (Exception xnnpackFailed) {
             OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
             opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+            NativeSpleeter.leanMemory(opts);
             opts.setIntraOpNumThreads(threads);
             OrtSession session = env.createSession(model.getAbsolutePath(), opts);
             result.provider = "cpu (xnnpack failed: " + xnnpackFailed.getMessage() + ")";

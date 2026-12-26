@@ -183,7 +183,7 @@ class WorkerSeparationEngine implements SeparationEngine {
           cancelTimer = setTimeout(() => {
             killHost(h);
             finish(() => reject(new Error("Separation cancelled.")));
-          }, this.opts.cancelGraceMs ?? 20_000);
+          }, this.opts.cancelGraceMs ?? 1_500);
         };
         const onWorkerError = (message: string) => {
           finish(() => reject(new Error(

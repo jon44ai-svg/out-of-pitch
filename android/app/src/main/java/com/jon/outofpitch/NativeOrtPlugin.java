@@ -2,7 +2,12 @@ package com.jon.outofpitch;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import android.provider.MediaStore;
+import androidx.core.content.FileProvider;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.PowerManager;
@@ -507,6 +512,72 @@ public class NativeOrtPlugin extends Plugin {
             call.resolve(ret);
         } catch (Exception e) {
             call.reject("readChunk failed: " + e.getMessage());
+        }
+    }
+
+    /** v0.7.39: log export that actually works in the APK WebView
+     *  (navigator.share/download are unreliable there). Share writes
+     *  the log to cacheDir and fires a real ACTION_SEND chooser via
+     *  FileProvider; saveLogs writes to Downloads via MediaStore
+     *  (no permission on Android 10+). */
+    @PluginMethod
+    public void shareLogs(PluginCall call) {
+        String text = call.getString("text");
+        if (text == null) { call.reject("text required"); return; }
+        try {
+            File file = new File(getContext().getCacheDir(), "out-of-pitch-logs.txt");
+            try (FileOutputStream fos = new FileOutputStream(file)) {
+                fos.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            Uri uri = FileProvider.getUriForFile(getContext(),
+                    getContext().getPackageName() + ".fileprovider", file);
+            Intent intent = new Intent(Intent.ACTION_SEND);
+            intent.setType("text/plain");
+            intent.putExtra(Intent.EXTRA_STREAM, uri);
+            intent.putExtra(Intent.EXTRA_SUBJECT, "out-of-pitch logs");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            Activity activity = getActivity();
+            if (activity == null) { call.reject("no activity for share sheet"); return; }
+            activity.startActivity(Intent.createChooser(intent, "Share out-of-pitch logs"));
+            call.resolve(new JSObject());
+        } catch (Throwable e) {
+            call.reject("shareLogs failed: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void saveLogs(PluginCall call) {
+        String text = call.getString("text");
+        if (text == null) { call.reject("text required"); return; }
+        try {
+            byte[] bytes = text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            String where;
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, "out-of-pitch-logs.txt");
+                values.put(MediaStore.Downloads.MIME_TYPE, "text/plain");
+                Uri uri = getContext().getContentResolver()
+                        .insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) throw new Exception("MediaStore insert returned null");
+                try (java.io.OutputStream out =
+                             getContext().getContentResolver().openOutputStream(uri)) {
+                    if (out == null) throw new Exception("cannot open Downloads file");
+                    out.write(bytes);
+                }
+                where = "Downloads/out-of-pitch-logs.txt";
+            } else {
+                File file = new File(getContext().getExternalFilesDir(null),
+                        "out-of-pitch-logs.txt");
+                try (FileOutputStream fos = new FileOutputStream(file)) {
+                    fos.write(bytes);
+                }
+                where = file.getAbsolutePath();
+            }
+            JSObject ret = new JSObject();
+            ret.put("path", where);
+            call.resolve(ret);
+        } catch (Throwable e) {
+            call.reject("saveLogs failed: " + e.getMessage());
         }
     }
 

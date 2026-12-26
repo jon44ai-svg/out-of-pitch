@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  NativeOrFallbackEngine, NativeSpleeterEngine, base64ToBytes, bytesToBase64,
+  NativeFailedError, NativeOrFallbackEngine, NativeSpleeterEngine, base64ToBytes, bytesToBase64,
   listOrphanNativeJobs, mdxDescriptor, nativeJobResumable, nativePlugin,
   parseWav16, resumeNativeJob, scnetDescriptor, shouldUseNative, stemDescriptors,
   type NativeJobRecord, type NativePlugin,
@@ -140,21 +140,66 @@ describe("native engine + fallback", () => {
     expect(progress[progress.length - 1]).toBe(1);
   });
 
-  it("falls back to worker engine with reason on native failure", async () => {
+  it("retries native at eco on failure, never silently uses web", async () => {
     const reasons: string[] = [];
+    const stemWav = new Uint8Array(
+      await encodeWav(new Float32Array(4).fill(0.1), 44100).arrayBuffer());
+    let calls = 0;
+    const threadsSeen: number[] = [];
     const native = new NativeSpleeterEngine(model, fakePlugin({
-      separateSpleeter: async () => { throw new Error("ORT session failed"); },
+      separateSpleeter: async (opts) => {
+        calls++;
+        threadsSeen.push(opts.threads);
+        if (calls === 1) throw new Error("Out of memory during native separation");
+        return {
+          stems: [{ name: "vocals", path: "/v.wav", sizeBytes: stemWav.length }],
+          provider: "xnnpack", threads: opts.threads, segmentMsMedian: 900,
+        };
+      },
+      readChunk: async ({ offset, length }) => {
+        const slice = stemWav.subarray(offset, offset + length);
+        return { base64: bytesToBase64(slice), bytesRead: slice.length };
+      },
     }));
-    const fallback: SeparationEngine = {
-      modelId: model.id,
-      separate: async () => [{ name: "vocals", pcm16: new Int16Array(2), sampleRate: 44100 }],
-      dispose: async () => undefined,
-    };
-    const engine = new NativeOrFallbackEngine(native, async () => fallback,
-      (r) => reasons.push(r));
-    const stems = await engine.separate(new Float32Array(4), 44100, () => undefined);
+    let webMade = false;
+    const engine = new NativeOrFallbackEngine(native, async () => {
+      webMade = true;
+      throw new Error("web must not be made silently");
+    }, (r) => reasons.push(r));
+    const stems = await engine.separate(new Float32Array(4), 44100, () => undefined,
+      undefined, { perf: { overlapFraction: 1, stepFraction: 0.25, dutyCycleMs: 0, threads: 8 } });
     expect(stems[0].name).toBe("vocals");
-    expect(reasons).toEqual(["ORT session failed"]);
+    expect(threadsSeen).toEqual([4, 2]);
+    expect(webMade).toBe(false);
+    expect(reasons[0]).toContain("retrying native at eco");
+  });
+
+  it("throws NativeFailedError when eco retry also fails", async () => {
+    const native = new NativeSpleeterEngine(model, fakePlugin({
+      separateSpleeter: async () => { throw new Error("Out of memory"); },
+    }));
+    let webMade = false;
+    const engine = new NativeOrFallbackEngine(native, async () => {
+      webMade = true;
+      throw new Error("web must not be made silently");
+    });
+    await expect(engine.separate(new Float32Array(4), 44100, () => undefined,
+      undefined, { perf: { overlapFraction: 1, stepFraction: 0.25, dutyCycleMs: 0, threads: 8 } }))
+      .rejects.toBeInstanceOf(NativeFailedError);
+    expect(webMade).toBe(false);
+  });
+
+  it("cancel settles immediately even if native segment hangs", async () => {
+    const native = new NativeSpleeterEngine(model, fakePlugin({
+      separateSpleeter: () => new Promise(() => undefined),
+    }));
+    const controller = new AbortController();
+    const started = Date.now();
+    const pending = native.separate(new Float32Array(4), 44100,
+      () => undefined, controller.signal);
+    setTimeout(() => controller.abort(), 20);
+    await expect(pending).rejects.toThrow("cancelled");
+    expect(Date.now() - started).toBeLessThan(1000);
   });
 
   it("mdx descriptor carries catalog params per model", () => {

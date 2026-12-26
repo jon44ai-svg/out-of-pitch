@@ -258,6 +258,34 @@ export class NativeEngine implements SeparationEngine {
     signal?: AbortSignal,
     options?: SeparateOptions,
   ): Promise<Stem[]> {
+    // v0.7.39 immediate cancel: settle the UI promise on abort even
+    // while a native ORT segment (uninterruptible, up to ~25 s for
+    // Kim) is still running; the Java cancel flag stops it at the
+    // next frame/segment boundary in the background.
+    if (!signal) return this.separateInner(stereoPcm, sampleRate, onProgress, signal, options);
+    let onAbort: () => void = () => undefined;
+    const aborted = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(new Error("Separation cancelled."));
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([
+        this.separateInner(stereoPcm, sampleRate, onProgress, signal, options),
+        aborted,
+      ]);
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  private async separateInner(
+    stereoPcm: Float32Array,
+    sampleRate: number,
+    onProgress: (fraction: number, detail?: ProgressDetail) => void,
+    signal?: AbortSignal,
+    options?: SeparateOptions,
+  ): Promise<Stem[]> {
     if (signal?.aborted) throw new Error("Separation cancelled.");
     const perf = perfFor(options);
     const jobId = `job-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
@@ -329,7 +357,9 @@ export class NativeEngine implements SeparationEngine {
     } finally {
       signal?.removeEventListener("abort", onAbort);
       await listener.remove().catch(() => undefined);
-      await this.plugin.cleanup({ jobId }).catch(() => undefined);
+      if (!signal?.aborted) {
+        await this.plugin.cleanup({ jobId }).catch(() => undefined);
+      }
     }
   }
 
@@ -411,9 +441,25 @@ export async function resumeNativeJob(
 /** Slice-1 name kept for callers/tests. */
 export { NativeEngine as NativeSpleeterEngine };
 
+/** Native failed even at eco settings; UI offers Retry eco / Use
+ *  web explicitly instead of silently falling back to a ~25 min
+ *  web run (Jon 2026-12-26). */
+export class NativeFailedError extends Error {
+  constructor(readonly reason: string) {
+    super(`Native separation failed: ${reason}`);
+    this.name = "NativeFailedError";
+  }
+}
+
+export const ECO_PERF = {
+  overlapFraction: 0.25, stepFraction: 0.5, dutyCycleMs: 0, threads: 2,
+} as const;
+
 /**
- * Native first, worker fallback on any non-cancel failure. The fallback
- * reason is reported via onFallback so the UI/log never hide it.
+ * Native first; on failure (OOM etc.) retry native once at eco
+ * settings (2 threads, low overlap) automatically, then surface
+ * NativeFailedError for an explicit user choice. Never silently
+ * downgrades a heavy model to the slow web engine.
  */
 export class NativeOrFallbackEngine implements SeparationEngine {
   readonly modelId: string;
@@ -440,14 +486,38 @@ export class NativeOrFallbackEngine implements SeparationEngine {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (signal?.aborted || message.includes("cancelled")) throw err;
-      this.onFallback?.(message);
-      onProgress(0);
-      const fallback = await this.makeFallback();
-      try {
-        return await fallback.separate(stereoPcm, sampleRate, onProgress, signal, options);
-      } finally {
-        await fallback.dispose().catch(() => undefined);
+      const alreadyEco = (options?.perf?.threads ?? 99) <= 2 &&
+        (options?.perf?.overlapFraction ?? 1) <= 0.25;
+      if (!alreadyEco) {
+        this.onFallback?.(`native failed (${message}) — retrying native at eco settings (2 threads, low overlap)`);
+        onProgress(0);
+        try {
+          return await this.native.separate(stereoPcm, sampleRate, onProgress, signal, {
+            ...options, heaviness: "eco", perf: { ...ECO_PERF },
+          });
+        } catch (ecoErr) {
+          const ecoMessage = ecoErr instanceof Error ? ecoErr.message : String(ecoErr);
+          if (signal?.aborted || ecoMessage.includes("cancelled")) throw ecoErr;
+          throw new NativeFailedError(ecoMessage);
+        }
       }
+      throw new NativeFailedError(message);
+    }
+  }
+
+  /** Explicit user-chosen web fallback (UI button after failure). */
+  async separateViaWeb(
+    stereoPcm: Float32Array,
+    sampleRate: number,
+    onProgress: (fraction: number, detail?: ProgressDetail) => void,
+    signal?: AbortSignal,
+    options?: SeparateOptions,
+  ): Promise<Stem[]> {
+    const fallback = await this.makeFallback();
+    try {
+      return await fallback.separate(stereoPcm, sampleRate, onProgress, signal, options);
+    } finally {
+      await fallback.dispose().catch(() => undefined);
     }
   }
 

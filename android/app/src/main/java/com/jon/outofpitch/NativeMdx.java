@@ -71,12 +71,16 @@ final class NativeMdx {
                                    int threads, double overlapFraction,
                                    AtomicBoolean cancelled,
                                    NativeSpleeter.Progress progress) throws Exception {
-        float[] pcm = NativeSpleeter.readWav16(inputWav);
+        // v0.7.39 OOM: song as shorts, ONE Int16 primary accumulator
+        // (residual = mix - primary, exact by iSTFT linearity), short
+        // weights. Was float pcm+2 float outputs+float weight
+        // (~287 MB for 3:53) beside ORT activations.
+        short[] pcm = NativeSpleeter.readWav16Shorts(inputWav);
         int frames = pcm.length / 2;
         if (frames == 0) throw new IOException("No audio to separate.");
         int segmentSamples = params.dimT * HOP;
-        float[][] outputs = new float[2][pcm.length]; // [primary, residual]
-        float[] weight = new float[frames];
+        short[] primary = new short[pcm.length];
+        short[] weight = new short[frames];
         int overlap = (int) Math.floor(OVERLAP * overlapFraction);
         int step = Math.max(44100, segmentSamples - overlap);
         int segmentCount = frames <= segmentSamples ? 1
@@ -94,18 +98,18 @@ final class NativeMdx {
                 if (cancelled.get()) throw new IOException("Separation cancelled.");
                 long t0 = System.nanoTime();
                 int end = Math.min(frames, start + segmentSamples);
-                float[][] stems = separateSegment(env, session, pool, pcm, start, end);
+                float[] stem = separateSegment(env, session, pool, pcm, start, end, cancelled);
                 for (int i = 0; i < end - start; i++) {
                     double w = 1;
                     if (start > 0 && i < overlap) w = Math.min(w, (double) i / overlap);
                     if (end < frames && i >= end - start - overlap) {
                         w = Math.min(w, (double) (end - start - i) / overlap);
                     }
-                    weight[start + i] += (float) w;
-                    for (int s = 0; s < 2; s++) {
-                        outputs[s][(start + i) * 2] += stems[s][i * 2] * (float) w;
-                        outputs[s][(start + i) * 2 + 1] += stems[s][i * 2 + 1] * (float) w;
-                    }
+                    NativeSpleeter.accumulateWeight(weight, start + i, w);
+                    NativeSpleeter.accumulate16(primary, (start + i) * 2,
+                            stem[i * 2] * (float) w);
+                    NativeSpleeter.accumulate16(primary, (start + i) * 2 + 1,
+                            stem[i * 2 + 1] * (float) w);
                 }
                 segmentMs.add((System.nanoTime() - t0) / 1_000_000);
                 segmentIndex++;
@@ -119,23 +123,36 @@ final class NativeMdx {
                 try { session.close(); } catch (Exception ignored) { }
             }
         }
-        for (int i = 0; i < frames; i++) {
-            float w = weight[i];
-            if (w > 1e-6f) {
-                for (int s = 0; s < 2; s++) {
-                    outputs[s][i * 2] /= w;
-                    outputs[s][i * 2 + 1] /= w;
-                }
-            }
-        }
         if (!outDir.exists() && !outDir.mkdirs()) throw new IOException("Cannot create " + outDir);
         // Residual first when it is the headline stem (mdx.ts order).
+        // Residual = mix - primary per sample (streamed, no buffer).
+        String[] names = {params.primaryStem, params.residualStem};
         int[] order = "accompaniment".equals(params.residualStem)
                 ? new int[]{0, 1} : new int[]{1, 0};
-        String[] names = {params.primaryStem, params.residualStem};
         for (int s : order) {
             File out = new File(outDir, names[s] + ".wav");
-            NativeSpleeter.writeWav16(out, outputs[s], 44100);
+            if (s == 0) {
+                NativeSpleeter.writeAccumulatorWav16(out, primary, weight, 44100);
+            } else {
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+                    fos.write(NativeSpleeter.wavHeader(pcm.length * 2, 44100));
+                    float[] chunk = new float[1 << 18];
+                    int filled = 0;
+                    for (int i = 0; i < frames; i++) {
+                        float w = NativeSpleeter.weightAt(weight, i);
+                        for (int ch = 0; ch < 2; ch++) {
+                            float pri = w > 1e-6f
+                                    ? (primary[i * 2 + ch] / 32767f) / w : 0f;
+                            chunk[filled++] = pcm[i * 2 + ch] / 32768f - pri;
+                            if (filled == chunk.length) {
+                                NativeSpleeter.writeFloatChunk(fos, chunk, filled);
+                                filled = 0;
+                            }
+                        }
+                    }
+                    if (filled > 0) NativeSpleeter.writeFloatChunk(fos, chunk, filled);
+                }
+            }
             result.stemFiles.add(out);
             result.stemNames.add(names[s]);
         }
@@ -150,6 +167,7 @@ final class NativeMdx {
         try {
             OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
             opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+            NativeSpleeter.leanMemory(opts);
             opts.setIntraOpNumThreads(1);
             opts.addXnnpack(Collections.singletonMap(
                     "intra_op_num_threads", String.valueOf(threads)));
@@ -159,6 +177,7 @@ final class NativeMdx {
         } catch (Exception xnnpackFailed) {
             OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
             opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+            NativeSpleeter.leanMemory(opts);
             opts.setIntraOpNumThreads(threads);
             OrtSession session = env.createSession(model.getAbsolutePath(), opts);
             result.provider = "cpu (xnnpack failed: " + xnnpackFailed.getMessage() + ")";
@@ -166,19 +185,21 @@ final class NativeMdx {
         }
     }
 
-    /** One segment: returns [primary, residual][interleaved pcm]. */
-    private float[][] separateSegment(OrtEnvironment env, OrtSession session,
-                                      ExecutorService pool, float[] pcm,
-                                      int start, int end) throws Exception {
+    /** One segment: primary stem interleaved pcm. Residual is
+     *  mix - primary at write time, so mix specs are not retained
+     *  (was float[2][dimT][bins*2] ~16 MB) and only one iSTFT pass
+     *  runs (half the DSP). Output tensor is read in place. */
+    private float[] separateSegment(OrtEnvironment env, OrtSession session,
+                                      ExecutorService pool, short[] pcm,
+                                      int start, int end,
+                                      AtomicBoolean cancelled) throws Exception {
         final int nFft = params.nFft;
         final int dimF = params.dimF;
         final int dimT = params.dimT;
-        final int bins = nFft / 2 + 1;
         final int segFrames = end - start;
-        // specs[ch][frame][bins*2]
-        final float[][][] specs = new float[2][dimT][bins * 2];
         final float[] input = new float[4 * dimF * dimT];
         runFrames(pool, 2 * dimT, task -> {
+            if (cancelled.get()) throw new IOException("Separation cancelled.");
             int ch = task / dimT;
             int frame = task % dimT;
             double[] re = new double[nFft];
@@ -189,67 +210,43 @@ final class NativeMdx {
             for (int i = 0; i < nFft; i++) {
                 int idx = base + i;
                 if (idx < segFrames) {
-                    re[i] = pcm[(start + idx) * 2 + ch] * window[i];
+                    re[i] = (pcm[(start + idx) * 2 + ch] / 32768.0) * window[i];
                 }
             }
             fft.transform(re, im, false, tmpRe, tmpIm);
-            float[] spec = specs[ch][frame];
-            for (int bin = 0; bin < bins; bin++) {
-                spec[bin * 2] = (float) re[bin];
-                spec[bin * 2 + 1] = (float) im[bin];
-            }
             for (int bin = 0; bin < dimF; bin++) {
                 input[((ch * 2) * dimF + bin) * dimT + frame] = (float) re[bin];
                 input[((ch * 2 + 1) * dimF + bin) * dimT + frame] = (float) im[bin];
             }
         });
-        float[] output;
+        if (cancelled.get()) throw new IOException("Separation cancelled.");
+        float[] result = new float[segFrames * 2];
+        double[] acc = new double[dimT * HOP];
+        final float[][] framePcm = new float[dimT][nFft];
         long[] dims = {1, 4, dimF, dimT};
         String inputName = session.getInputNames().iterator().next();
         try (OnnxTensor tensor = OnnxTensor.createTensor(
                 env, FloatBuffer.wrap(input), dims);
              OrtSession.Result out = session.run(
                      Collections.singletonMap(inputName, tensor))) {
-            FloatBuffer buf = ((OnnxTensor) out.get(0)).getFloatBuffer();
-            output = new float[buf.remaining()];
-            buf.get(output);
-        }
-        if (output.length < input.length) {
-            throw new IOException("MDX model returned unexpected output size.");
-        }
-        // Per stem/channel frame buffers (was [2][2][dimT][nFft] =
-        // ~63 MB for Voc_FT_4x; now one channel at a time, ~16 MB —
-        // part of the v0.7.36 resume-crash OOM fix).
-        float[][] result = new float[2][segFrames * 2];
-        double[] acc = new double[dimT * HOP];
-        for (int stem = 0; stem < 2; stem++) {
+            final FloatBuffer output = ((OnnxTensor) out.get(0)).getFloatBuffer();
+            if (output.remaining() < input.length) {
+                throw new IOException("MDX model returned unexpected output size.");
+            }
             for (int ch = 0; ch < 2; ch++) {
-                final float[][] framePcm = new float[dimT][nFft];
-                final int stemF = stem;
                 final int chF = ch;
                 runFrames(pool, dimT, task -> {
+                    if (cancelled.get()) throw new IOException("Separation cancelled.");
                     int frame = task;
                     double[] re = new double[nFft];
                     double[] im = new double[nFft];
                     double[] tmpRe = new double[nFft];
                     double[] tmpIm = new double[nFft];
-                    float[] spec = specs[chF][frame];
-                    for (int bin = 0; bin < bins; bin++) {
-                        double priRe = 0;
-                        double priIm = 0;
-                        if (bin < dimF) {
-                            priRe = output[((chF * 2) * dimF + bin) * dimT + frame]
-                                    * params.compensate;
-                            priIm = output[((chF * 2 + 1) * dimF + bin) * dimT + frame]
-                                    * params.compensate;
-                        }
-                        if (stemF == 0) {
-                            re[bin] = priRe;
-                            im[bin] = priIm;
-                        } else {
-                            re[bin] = spec[bin * 2] - priRe;
-                            im[bin] = spec[bin * 2 + 1] - priIm;
-                        }
+                    for (int bin = 0; bin < dimF; bin++) {
+                        re[bin] = output.get(((chF * 2) * dimF + bin) * dimT + frame)
+                                * params.compensate;
+                        im[bin] = output.get(((chF * 2 + 1) * dimF + bin) * dimT + frame)
+                                * params.compensate;
                     }
                     for (int bin = 1; bin < nFft / 2; bin++) {
                         re[nFft - bin] = re[bin];
@@ -268,8 +265,7 @@ final class NativeMdx {
                 }
                 for (int i = 0; i < segFrames; i++) {
                     double v = envelope[i] > 1e-8 ? acc[i] / envelope[i] : 0;
-                    result[stem][i * 2 + ch] =
-                            (float) Math.max(-1, Math.min(1, v));
+                    result[i * 2 + ch] = (float) Math.max(-1, Math.min(1, v));
                 }
             }
         }

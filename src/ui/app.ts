@@ -2,7 +2,7 @@ import { mergeCatalog, parseModelCsv, searchModels } from "../catalog/csv";
 import { isCompanionModel, isRunnable, isSelectableSeparation } from "../engines/registry";
 import { createSeparationEngine } from "../engines/worker-client";
 import {
-  NativeOrFallbackEngine, NativeSpleeterEngine, listOrphanNativeJobs,
+  NativeFailedError, NativeOrFallbackEngine, NativeSpleeterEngine, listOrphanNativeJobs,
   nativeJobResumable, nativePlugin, resumeNativeJob, shouldUseNative,
   type NativeJobRecord,
 } from "../engines/native";
@@ -49,6 +49,7 @@ import {
   saveCheckpointMeta, saveSegmentCheckpoint, type CheckpointMeta,
 } from "../storage/checkpoint";
 import { copyLogs, downloadLogs, shareLogs } from "./logExport";
+import { loadPersistedLog, logSessionHeader, persistLog, trimLog } from "../runtime/logStore";
 import {
   PlayerEngine, formatTime, wireMediaSession,
   type AudioContextLike, type LoopRegion, type MediaSessionLike, type PlayerTrack, type PreviewMode,
@@ -241,6 +242,9 @@ export class App {
   // These flags make busy state explicit in the UI (disabled controls,
   // Cancel only while something is actually running).
   private separating = false;
+  private cancelling = false;
+  /** Native failed even at eco: explicit Retry eco / Use web choice. */
+  private nativeChoice: { modelId: string; reason: string } | null = null;
   private separatingModelId: string | null = null;
   private downloadingModel = false;
   private downloadingAudio = false;
@@ -248,7 +252,7 @@ export class App {
   private ytQuery = "";
   private ytResults: YoutubeSearchResult[] = [];
   private ytSearched = false;
-  private log: LogEntry[] = [];
+  private log: LogEntry[] = loadPersistedLog();
   private separationStartedAt = 0;
   // Engine-phase clock for the ETA estimator, separate from the total
   // elapsed shown to Jon: loading/downloading before the engine starts
@@ -326,11 +330,19 @@ export class App {
 
   private addLog(section: string, message: string): void {
     this.log.push({ at: new Date().toISOString(), section, message });
-    if (this.log.length > 500) this.log.shift();
+    this.log = trimLog(this.log);
+    persistLog(this.log);
   }
 
   constructor(root: HTMLElement) {
     this.root = root;
+    this.addLog("app", logSessionHeader({
+      version: APP_VERSION, nativeApp: this.nativeApp,
+      userAgent: navigator.userAgent,
+      deviceMemoryGb: (navigator as { deviceMemory?: number }).deviceMemory,
+      hardwareConcurrency: navigator.hardwareConcurrency,
+      crossOriginIsolated: globalThis.crossOriginIsolated ?? false,
+    }));
     // Phone music player / lock-screen controls (guarded: not every
     // browser has Media Session).
     const session = "mediaSession" in navigator
@@ -1296,11 +1308,22 @@ export class App {
     // Bug #5: Cancel sat enabled while idle (and after a failure), inviting
     // taps that did nothing or aborted a stale controller. It is only
     // live while a separation or model download is actually running.
-    const cancel = el("button", "", "Cancel");
+    const cancel = el("button", "", this.cancelling ? "Force stop" : "Cancel");
     cancel.disabled = !this.separating && !this.downloadingModel;
     cancel.onclick = () => {
-      this.status = "Cancelling… (the current segment/download chunk finishes first)";
-      this.renderStatus();
+      if (this.cancelling) {
+        // Second tap: force the UI free now; background native/worker
+        // work is already signalled and dies at its next boundary.
+        this.endHeartbeat();
+        this.separating = false;
+        this.cancelling = false;
+        this.status = "Separation stopped. Song and model are still selected — tap Separate to run again.";
+        this.render();
+        return;
+      }
+      this.cancelling = true;
+      this.status = "Cancelling…";
+      this.render();
       this.abort?.abort();
     };
     if (this.checkpoint && !this.separating) {
@@ -1352,6 +1375,27 @@ export class App {
     if (!this.source) row.append(el("span", "meta", "Select or upload a song first."));
     section.append(row);
 
+    if (this.nativeChoice && !this.separating) {
+      const choice = this.nativeChoice;
+      const banner = el("div", "row");
+      banner.append(el("span", "meta",
+        `Native separation ran out of memory (${choice.reason}). ` +
+        "Retry native at eco settings, or use the web engine (much slower)?"));
+      const retryEco = el("button", "primary", "Retry native (eco)");
+      retryEco.onclick = () => {
+        this.nativeChoice = null;
+        void this.runSeparation(choice.modelId, { forceEco: true });
+      };
+      const useWeb = el("button", "", "Use web engine");
+      useWeb.onclick = () => {
+        this.nativeChoice = null;
+        void this.runSeparation(choice.modelId, { forceWeb: true });
+      };
+      const dismiss = el("button", "", "Dismiss");
+      dismiss.onclick = () => { this.nativeChoice = null; this.render(); };
+      banner.append(retryEco, useWeb, dismiss);
+      section.append(banner);
+    }
     if (this.stems.length) section.append(this.abCompareView(chosen));
     if (this.stems.length) section.append(this.stemMixer());
     return section;
@@ -1375,7 +1419,7 @@ export class App {
 
   private async runSeparation(
     modelId: string,
-    opts: { resume?: CheckpointMeta; route?: BatchRoute; asB?: boolean } = {},
+    opts: { resume?: CheckpointMeta; route?: BatchRoute; asB?: boolean; forceWeb?: boolean; forceEco?: boolean } = {},
   ): Promise<boolean> {
     const model = this.catalog.find((m) => m.id === modelId);
     if (!model || !this.source || !model.engine) return false;
@@ -1522,7 +1566,7 @@ export class App {
         separationLoadStatus(await ortCacheState(), source.title, model.name);
       this.render();
       // Resume reuses the checkpoint's mode/config so segment starts match.
-      const runHeaviness = opts.resume?.heaviness ?? this.settings.heaviness;
+      const runHeaviness = opts.resume?.heaviness ?? (opts.forceEco ? "eco" : this.settings.heaviness);
       const perf = opts.resume?.perf ?? this.perfConfig[runHeaviness];
       const effectiveThreads = configureOrtThreads(perf.threads);
       // Speed bundle: actual provider (WebGPU vs silent WASM fallback),
@@ -1554,7 +1598,7 @@ export class App {
         this.addLog("separation", `worker fallback to main thread: ${reason}`);
       };
       const plugin = nativePlugin();
-      const useNative = !!plugin && shouldUseNative({
+      const useNative = !opts.forceWeb && !!plugin && shouldUseNative({
         nativeApp: this.nativeApp,
         engineKey: model.engine,
         computeMode: this.settings.computeMode,
@@ -1566,9 +1610,10 @@ export class App {
             new NativeSpleeterEngine(model, plugin),
             () => createSeparationEngine(model, this.store, { onFallback: workerFallback }),
             (reason) => {
-              fallbackNote += `Native separation failed (${reason}) — separating with the web engine instead. `;
-              this.addLog("separation", `native fallback to worker: ${reason}`);
-              this.progress.label = fallbackNote + `Separating on this device — "${source.title}" with ${model.name}…`;
+              fallbackNote = `${reason}. `;
+              this.addLog("separation", reason);
+              this.progress.label = fallbackNote +
+                `Separating natively in the app (eco) — "${source.title}" with ${model.name}…`;
               this.renderStatus();
             })
         : await createSeparationEngine(model, this.store, { onFallback: workerFallback });
@@ -1597,7 +1642,8 @@ export class App {
       this.etaEstimator.begin(opts.resume?.segmentIndex ?? 0, opts.resume?.segmentCount ?? 0);
       this.addLog("separation",
         `${opts.resume ? "resume" : "start"} ${model.name} heaviness=${runHeaviness} ` +
-        `perf=${JSON.stringify(perf)} threads=${effectiveThreads} song="${source.title}"`);
+        `perf=${JSON.stringify(perf)} nativeThreads=${useNative ? Math.max(1, Math.min(4, perf.threads || 4)) : 0} ` +
+        `ortWebThreads=${effectiveThreads} song="${source.title}"`);
       const songId = this.selectedSongId ?? `unsaved:${source.title}:${source.durationSec}`;
       // Per-segment timing for the done log line (median segment ms).
       const segmentTimes: number[] = [];
@@ -1656,6 +1702,10 @@ export class App {
       // Cancelling is not a failure; and translate ORT's cryptic
       // concurrency error if it ever surfaces again despite the queue.
       cancelled = message.includes("cancelled");
+      if (err instanceof NativeFailedError) {
+        this.nativeChoice = { modelId: model.id, reason: err.reason };
+        this.addLog("separation", `native failed, awaiting user choice: ${err.reason}`);
+      }
       this.status = cancelled
         ? "Separation cancelled. Song and model are still selected — tap Separate to run again."
         : message.includes("Session already started")
@@ -1668,6 +1718,7 @@ export class App {
       if (cancelled) { await clearCheckpoint(); this.checkpoint = null; }
       await engine?.dispose().catch(() => undefined);
       this.separating = false;
+      this.cancelling = false;
       this.separatingModelId = null;
       this.render();
     }
@@ -4479,7 +4530,7 @@ export class App {
             : "MIDI controllers need Web MIDI, which this app's WebView does not provide — mapping is documented as a follow-up, not half-wired.")));
       }},
       { title: "Logs", keywords: "logs export copy clipboard debug sections", build: (box) => {
-        box.append(el("p", "meta", "Choose sections, then copy or export. Logs stay on this device until you share them."));
+        box.append(el("p", "meta", "Choose sections, then copy or export. Logs persist on this device across restarts (last 1000 entries) until you share them."));
         const checks = new Map<string, { checked: boolean }>();
         for (const name of LOG_SECTIONS) {
           const state = { checked: true };
@@ -4520,9 +4571,9 @@ export class App {
           this.renderStatus();
         };
         const exp = el("button", "", "Export logs");
-        exp.onclick = () => {
+        exp.onclick = async () => {
           refreshArea();
-          this.status = downloadLogs(collect());
+          this.status = await downloadLogs(collect());
           this.renderStatus();
         };
         row.append(share, copy, exp); box.append(row, area);
