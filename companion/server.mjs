@@ -35,8 +35,27 @@ const execFileAsync = promisify(execFile);
 const PORT = Number(process.env.PORT || 8787);
 const GRAYJAY_YT_CONFIG = "https://plugins.grayjay.app/Youtube/YoutubeConfig.json";
 
+// Only the published PWA, the APK (https://localhost) and local dev servers
+// may drive the companion. No Origin = not a cross-site fetch (curl, tests).
+const ALLOWED_ORIGIN = /^(https:\/\/jon44ai-svg\.github\.io|https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?)$/;
+const LOCAL_HOST = /^(localhost|127\.0\.0\.1)(:\d+)?$/; // blocks DNS rebinding
+
+export function isAllowedRequest({ origin, host }) {
+  return LOCAL_HOST.test(host || "") && (origin === undefined || ALLOWED_ORIGIN.test(origin));
+}
+
+/** A YouTube URL, normalised; anything else (options, files, LAN hosts) is null. */
+export function youtubeUrl(value) {
+  let url;
+  try { url = new URL(value); } catch { return null; }
+  const host = /^(([\w-]+\.)?youtube\.com|youtu\.be)$/.test(url.hostname);
+  return host && /^https?:$/.test(url.protocol) ? url.href : null;
+}
+
 function cors(res) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  const origin = res.req.headers.origin;
+  if (origin) res.setHeader("Access-Control-Allow-Origin", origin);
+  res.setHeader("Vary", "Origin");
   // POST included: /separate sends audio/wav, which preflights (bug #7).
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Range");
@@ -92,7 +111,7 @@ async function youtubeSearch(query, limit) {
 }
 
 async function youtubeFormats(videoUrl) {
-  const info = await runYtDlp(["-J", "--no-playlist", "--no-warnings", videoUrl]);
+  const info = await runYtDlp(["-J", "--no-playlist", "--no-warnings", "--", videoUrl]);
   const formats = (info.formats || [])
     .filter((f) => f.acodec && f.acodec !== "none" && (!f.vcodec || f.vcodec === "none") && f.url)
     .map((f) => ({
@@ -145,7 +164,7 @@ function streamYtDlpDownload(res, videoUrl, formatId) {
   const child = spawn("yt-dlp", [
     "--no-playlist", "--no-warnings", "--no-progress",
     "--http-chunk-size", "1M",
-    "-f", formatId, "-o", "-", videoUrl,
+    "-f", formatId, "-o", "-", "--", videoUrl,
   ]);
   child.stdout.pipe(res);
   child.stderr.on("data", (d) => console.error("yt-dlp:", String(d).slice(0, 300)));
@@ -1094,6 +1113,10 @@ export async function checkForUpdate(fetchImpl = fetch) {
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, `http://localhost:${PORT}`);
   try {
+    if (!isAllowedRequest(req.headers)) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ error: "Origin or Host not allowed" }));
+    }
     if (req.method === "OPTIONS") { cors(res); res.writeHead(204); return res.end(); }
     if (url.pathname === "/health") {
       return json(res, 200, { ok: true, service: "out-of-pitch-companion", version: COMPANION_VERSION, grayjayPluginConfig: GRAYJAY_YT_CONFIG });
@@ -1274,14 +1297,18 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { suggestions });
     }
     if (url.pathname === "/youtube/formats") {
-      const videoUrl = url.searchParams.get("url");
-      if (!videoUrl) return json(res, 400, { error: "Missing ?url=" });
+      const videoUrl = youtubeUrl(url.searchParams.get("url"));
+      if (!videoUrl) return json(res, 400, { error: "?url= must be a YouTube link" });
       return json(res, 200, await youtubeFormats(videoUrl));
     }
     if (url.pathname === "/youtube/download") {
       const video = url.searchParams.get("video");
       const format = url.searchParams.get("format");
-      if (video && format) return streamYtDlpDownload(res, video, format);
+      if (video && format) {
+        const videoUrl = youtubeUrl(video);
+        if (!videoUrl) return json(res, 400, { error: "?video= must be a YouTube link" });
+        return streamYtDlpDownload(res, videoUrl, format);
+      }
       const target = url.searchParams.get("url");
       if (!target) return json(res, 400, { error: "Missing ?video=&format= (or legacy ?url=)" });
       return await proxyDownload(req, res, target);
